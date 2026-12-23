@@ -43,7 +43,7 @@ import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { resolveEvalBackends } from "./eval-backends";
 import { invalidateGithubCacheForBashCommand, invalidateGithubCacheForBashResult } from "./gh-cache-invalidation";
-import { serviceLogs, startService, type ServiceReady } from "../launch/services";
+import { normalizeServiceReady, serviceLogs, startService, type ServiceReady } from "../launch/services";
 import { isFindEnabled } from "./jfind";
 import { formatArtifactErrorNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
@@ -509,23 +509,6 @@ export interface BashToolInput {
 function blankToUndefined(value: string | undefined): string | undefined {
 	const trimmed = value?.trim();
 	return trimmed ? trimmed : undefined;
-}
-
-/**
- * Drops readiness fields that carry no condition, and the whole spec when none
- * survive. An empty `log` pattern would otherwise match the first byte of
- * output, an empty `host` would break the TCP probe, and a zero `port` (how
- * tool-call layers materialize an unset number; no listener has it) would fail
- * port validation, so placeholder values must not reach {@link startService}.
- */
-function normalizeReady(ready: ServiceReady | undefined): ServiceReady | undefined {
-	if (!ready) return undefined;
-	const log = blankToUndefined(ready.log);
-	const host = blankToUndefined(ready.host);
-	const port = Number.isFinite(ready.port) && ready.port !== 0 ? ready.port : undefined;
-	const timeout = Number.isFinite(ready.timeout) ? ready.timeout : undefined;
-	if (log === undefined && host === undefined && port === undefined && timeout === undefined) return undefined;
-	return { log, host, port, timeout };
 }
 
 export interface BashToolOptions {}
@@ -1374,15 +1357,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 	async #execute(
 		toolCallId: string,
-		{
-			command: rawCommand,
-			timeout: rawTimeout,
-			cwd,
-			name: rawName,
-			ready: rawReady,
-			async: rawAsync,
-			pty,
-		}: BashToolInput,
+		{ command: rawCommand, timeout: rawTimeout, cwd, name: rawName, ready, async: rawAsync, pty }: BashToolInput,
 		ran: { cwd?: string; cdSeparator?: ";" },
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
@@ -1426,7 +1401,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// `name` is no service name, and service-only fields with nothing in
 		// them are not a service request.
 		const name = blankToUndefined(rawName);
-		const ready = normalizeReady(rawReady);
 		const asyncRequested = rawAsync === true;
 		const pendingNotices: string[] = [];
 		if (name !== undefined) {
@@ -1435,10 +1409,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				pendingNotices.push("Ignored timeout: service-only; readiness follows ready.timeout.");
 			if (asyncRequested)
 				pendingNotices.push("Ignored async: service-only; a service start is asynchronous already.");
-		} else if (ready !== undefined && (ready.log !== undefined || ready.port !== undefined)) {
-			// Host/timeout only configure a readiness condition; neither requests one.
-			// Keep service validation unchanged, but only warn when a condition was
-			// actually ignored.
+		} else if (normalizeServiceReady(ready)) {
 			pendingNotices.push("Ignored ready: service-only, and no service name was given.");
 		}
 		if (name === undefined && asyncRequested && !cfgAsyncEnabled.get(this.session.settings)) {

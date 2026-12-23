@@ -30,6 +30,40 @@ const baseSnapshot = {
 	detached: false,
 };
 
+describe("launch readiness protocol", () => {
+	function parseStartReady(ready: unknown) {
+		const spec = {
+			name: "monitor",
+			application: "sleep",
+			args: ["30"],
+			env: {},
+			cwd: process.cwd(),
+			pty: false,
+			restart: "no",
+			persist: false,
+			ready,
+		};
+		const request = parseDaemonWireRequest({ id: "start", token: "token", operation: { op: "start", spec } });
+		if (request.operation.op !== "start") throw new Error("Expected start");
+		return request.operation.spec.ready;
+	}
+
+	it("drops empty conditions before requiring a readiness timeout", () => {
+		expect(parseStartReady({ log: null, port: null, host: "127.0.0.1", timeout: 30 })).toBeUndefined();
+		expect(parseStartReady({ log: "", timeoutMs: 30_000 })).toBeUndefined();
+	});
+
+	it("keeps the remaining condition and requires its wire timeout", () => {
+		expect(parseStartReady({ log: "READY", port: null, timeoutMs: 500 })).toEqual({ log: "READY", timeoutMs: 500 });
+		expect(parseStartReady({ log: "", port: 65_535, timeoutMs: 500 })).toEqual({ port: 65_535, timeoutMs: 500 });
+		expect(() => parseStartReady({ port: 1, timeout: 30 })).toThrow("ready.timeoutMs");
+	});
+
+	it.each([0, 70_000, 1.5, "80"])("rejects invalid wire port %p", port => {
+		expect(() => parseStartReady({ port, timeoutMs: 500 })).toThrow("ready.port");
+	});
+});
+
 describe("launch logs protocol", () => {
 	it("decodes terminal rows without changing their bytes", () => {
 		const terminalRows = ["\x1b[0m\x1b[1;38;5;2mready", "", "界e\u0301"];

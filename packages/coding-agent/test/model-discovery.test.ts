@@ -33,7 +33,7 @@ import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver
 import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
 describe("ModelRegistry runtime discovery", () => {
 	let tempDir: string;
@@ -992,6 +992,71 @@ describe("ModelRegistry runtime discovery", () => {
 				["ollama", "llama.cpp", "lm-studio"].map(id => registry.getProviderDiscoveryState(id)?.optional),
 			).toEqual([false, false, false]);
 		}
+	});
+
+	test("logs refused optional local probes at debug without hiding discovery failures", async () => {
+		using _lmStudio = withEnv("LM_STUDIO_BASE_URL", undefined);
+		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const port = new URL(String(input)).port;
+				if (port === "11434")
+					throw Object.assign(new TypeError("Unable to connect"), { code: "ConnectionRefused" });
+				if (port === "1234") throw new Error("connect ECONNREFUSED 127.0.0.1:1234");
+				throw new TypeError("fetch failed", { cause: Object.assign(new Error(), { code: "ECONNREFUSED" }) });
+			},
+		});
+		const providers = ["ollama", "lm-studio", "llama.cpp"];
+		await registry.refreshDiscoverableProviders(providers, "online");
+		for (const provider of providers) {
+			expect(registry.getProviderDiscoveryState(provider)?.status).toBe("unavailable");
+			expect(debug).toHaveBeenCalledWith(
+				"model discovery failed for provider",
+				expect.objectContaining({ provider }),
+			);
+		}
+		expect(warn).not.toHaveBeenCalledWith("model discovery failed for provider", expect.anything());
+	});
+
+	test("warns on refused configured endpoints, even when the endpoint is local", async () => {
+		using _ollama = withEnv("OLLAMA_BASE_URL", "http://ollama.example:11434");
+		using _lmStudio = withEnv("LM_STUDIO_BASE_URL", "http://127.0.0.1:1234/v1");
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async () => {
+				throw new Error("connect ECONNREFUSED");
+			},
+		});
+		const providers = ["ollama", "lm-studio"];
+		await registry.refreshDiscoverableProviders(providers, "online");
+		for (const provider of providers) {
+			expect(warn).toHaveBeenCalledWith(
+				"model discovery failed for provider",
+				expect.objectContaining({ provider }),
+			);
+		}
+		expect(registry.drainConfigWarnings()).toHaveLength(2);
+	});
+
+	test("a refused probe does not suppress a later warning with the same message and a different code", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		let code = "ECONNREFUSED";
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async () => {
+				throw Object.assign(new TypeError("Unable to connect"), { code });
+			},
+		});
+		await registry.refreshProvider("ollama", "online");
+		expect(warn).not.toHaveBeenCalled();
+		code = "ETIMEDOUT";
+		await registry.refreshProvider("ollama", "online");
+		await registry.refreshProvider("ollama", "online");
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn).toHaveBeenCalledWith(
+			"model discovery failed for provider",
+			expect.objectContaining({ provider: "ollama" }),
+		);
 	});
 
 	test("uses OLLAMA_HOST for implicit ollama discovery", async () => {

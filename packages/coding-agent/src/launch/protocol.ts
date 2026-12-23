@@ -1,4 +1,5 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import {
 	type DaemonState,
 	type DaemonRestartPolicy,
@@ -203,14 +204,23 @@ function readyPendingList(value: unknown): ("log" | "port")[] {
 	return result;
 }
 
-function readySpec(value: unknown): DaemonReadySpec {
+/** Host and timeout configure a probe; neither requests one on its own. */
+export function parseReadyConditions(source: { log?: unknown; port?: unknown }) {
+	const log = optionalRawString(source.log ?? undefined, "ready.log") || undefined;
+	const port = source.port ?? undefined;
+	if (port !== undefined && (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65_535))
+		throw new ToolError("ready.port must be an integer from 1 to 65535");
+	if (log === undefined && port === undefined) return undefined;
+	return { log, port };
+}
+
+function readySpec(value: unknown): DaemonReadySpec | undefined {
 	const source = record(value, "ready");
-	const log = optionalString(source.log, "ready.log");
-	const port = optionalNumber(source.port, "ready.port");
+	const conditions = parseReadyConditions(source);
+	if (!conditions) return undefined;
 	const host = optionalString(source.host, "ready.host");
 	const timeoutMs = numberValue(source.timeoutMs, "ready.timeoutMs");
-	if (!log && port === undefined) throw new Error("ready requires log or port");
-	return { log, port, host, timeoutMs };
+	return { ...conditions, host, timeoutMs };
 }
 
 /** Decode and validate a daemon launch specification. */

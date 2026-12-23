@@ -14,6 +14,7 @@
  */
 import * as fs from "node:fs";
 import { performance } from "node:perf_hooks";
+import { withLoopPhase } from "@oh-my-pi/pi-utils";
 import { getDebugLogPath } from "@oh-my-pi/pi-utils/dirs";
 import { $flag } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -2988,6 +2989,10 @@ export class TUI extends Container {
 	}
 
 	#handleInput(data: string): void {
+		withLoopPhase("ui.input", () => this.#dispatchInput(data));
+	}
+
+	#dispatchInput(data: string): void {
 		// Tern Surface Protocol events (acks, pointer actions, resize, theme)
 		// are terminal reports, never keystrokes.
 		if (data.startsWith(TSP_PREFIX)) {
@@ -4060,6 +4065,10 @@ export class TUI extends Container {
 
 	/** Render one frame: alt-screen modal, provider plan, or children fallback. */
 	#doRender(): void {
+		withLoopPhase("ui.render", () => this.#renderFrame());
+	}
+
+	#renderFrame(): void {
 		if (this.#stopped) return;
 		if (this.#nativeLive) {
 			this.#native!.render();

@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { adaptSchemaForStrict, isJsonSchemaValueValid, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
+import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { procmgr, setProcessName, TempDir } from "@oh-my-pi/pi-utils";
@@ -909,32 +911,91 @@ describe("bash services via proc://", () => {
 		}
 	}, 20_000);
 
-	it("starts a service at log readiness when the tool call materialized an unset port as zero", async () => {
-		using temp = TempDir.createSync("@omp-proc-service-port0-");
-		const cwd = path.join(temp.path(), "project");
-		const runtimeDir = path.join(temp.path(), "runtime");
-		await fs.mkdir(cwd);
-		const client = await createDaemonBrokerClient(cwd, { runtimeDir, idleGraceMs: 5_000 });
-		const spy = vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(client);
-		const oldTitle = process.title;
-		const broker = startBroker(cwd, runtimeDir);
+	it.each([{ log: null, port: null, host: "127.0.0.1", timeout: 30 }, { log: "" }])(
+		"runs async sleep without an ignored readiness warning for %p",
+		async ready => {
+			const manager = new AsyncJobManager({});
+			const bash = new BashTool(toolSession(process.cwd(), manager, { async: true }));
+			try {
+				const args = validateToolArguments(bash, {
+					type: "toolCall",
+					id: "sleep",
+					name: bash.name,
+					arguments: { command: "sleep 0", async: true, ready },
+				});
+				const result = await bash.execute("sleep", bash.parameters.assert(args));
+				const id = result.details?.async?.jobId;
+				if (!id) throw new Error("Expected a background job");
+				await manager.waitForAll();
+				expect(manager.getJob(id)?.status).toBe("completed");
+				expect(result.details?.service).toBeUndefined();
+				expect(result.content[0]?.type === "text" ? result.content[0].text : "").not.toContain("Ignored ready:");
+			} finally {
+				await manager.dispose();
+			}
+		},
+	);
+
+	it.each([
+		{ port: 0, log: "READY", name: "port0-service" },
+		{ port: 70_000, log: "", name: "bad-port" },
+		{ port: 0, log: "", name: "" },
+	])("rejects invalid ready.port $port for '$name' before launch", async ({ port, log, name }) => {
+		const broker = vi.spyOn(daemonClient, "daemonClientForProject").mockRejectedValue(new Error("Unexpected launch"));
 		try {
-			const result = await new BashTool(toolSession(cwd)).execute("service", {
-				command: "printf 'READY\\n'; sleep 30",
-				name: "port0-service",
-				ready: { log: "READY", port: 0, host: "", timeout: 5 },
-				pty: false,
-			});
-			expect(result.details?.service).toMatchObject({ name: "port0-service", ready: true, timedOut: false });
+			const bash = new BashTool(toolSession(process.cwd()));
+			const result = bash.execute("bad-port", { command: "true", name, ready: { log, port, host: "", timeout: 5 } });
+			await expect(result).rejects.toBeInstanceOf(ToolError);
+			await expect(result).rejects.toThrow("ready.port");
+			expect(broker).not.toHaveBeenCalled();
 		} finally {
-			await client.request({ op: "stop", name: "port0-service", timeoutMs: 1_000 }).catch(() => undefined);
-			await client.request({ op: "shutdown" }).catch(() => undefined);
-			client.close();
-			await broker;
-			setProcessName(oldTitle);
-			spy.mockRestore();
+			broker.mockRestore();
 		}
-	}, 20_000);
+	});
+
+	it.each([
+		{ ready: { log: " READY ", port: null, host: "", timeout: 5 }, state: "ready" },
+		{ ready: { log: null, port: null, host: "127.0.0.1", timeout: 30 }, state: "running" },
+		{ ready: { log: "" }, state: "running" },
+	])(
+		"starts a named service in $state with $ready",
+		async ({ ready, state }) => {
+			using temp = TempDir.createSync("@omp-proc-service-ready-");
+			const cwd = path.join(temp.path(), "project");
+			const runtimeDir = path.join(temp.path(), "runtime");
+			await fs.mkdir(cwd);
+			const client = await createDaemonBrokerClient(cwd, { runtimeDir, idleGraceMs: 5_000 });
+			const spy = vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(client);
+			const requests = vi.spyOn(client, "request");
+			const oldTitle = process.title;
+			const broker = startBroker(cwd, runtimeDir);
+			try {
+				const bash = new BashTool(toolSession(cwd, undefined, { async: true }));
+				const command = ready.log ? "printf 'READY\\n'; sleep 30" : "sleep 30";
+				const args = validateToolArguments(bash, {
+					type: "toolCall",
+					id: "service",
+					name: bash.name,
+					arguments: { command, name: "monitor", ready, pty: false, async: true },
+				});
+				const result = await bash.execute("service", bash.parameters.assert(args));
+				expect(result.details?.service).toMatchObject({ name: "monitor", state, ready: true, timedOut: false });
+				// Older brokers reject empty ready objects, even when newer brokers normalize them.
+				const start = requests.mock.calls.find(([op]) => op.op === "start")?.[0];
+				if (start?.op !== "start") throw new Error("Expected a service launch");
+				expect(start.spec.ready).toEqual(state === "running" ? undefined : { log: "READY", timeoutMs: 5_000 });
+			} finally {
+				requests.mockRestore();
+				await client.request({ op: "stop", name: "monitor", timeoutMs: 1_000 }).catch(() => undefined);
+				await client.request({ op: "shutdown" }).catch(() => undefined);
+				client.close();
+				await broker;
+				setProcessName(oldTitle);
+				spy.mockRestore();
+			}
+		},
+		20_000,
+	);
 
 	it("still rejects validation and launch failures when a steer is queued", async () => {
 		const steering = new AbortController();
@@ -1050,13 +1111,13 @@ describe("bash services via proc://", () => {
 		{
 			label: "materialized placeholders",
 			name: "",
-			ready: { log: "", port: 0, host: "", timeout: 30 },
+			ready: { log: "", host: "", timeout: 30 },
 			ignored: false,
 		},
 		{ label: "blank fields", name: "   ", ready: { log: "", host: "" }, ignored: false },
 		{ label: "timeout only", ready: { timeout: 30 }, ignored: false },
 		{ label: "host only", ready: { host: "127.0.0.1" }, ignored: false },
-		{ label: "log condition", ready: { log: "READY", port: 0, timeout: 30 }, ignored: true },
+		{ label: "log condition", ready: { log: "READY", timeout: 30 }, ignored: true },
 		{ label: "port condition", name: "", ready: { log: "", port: 1, host: "", timeout: 1 }, ignored: true },
 	])("runs plain commands with $label and only warns for readiness conditions", async ({ name, ready, ignored }) => {
 		const bash = new BashTool(toolSession(process.cwd()));

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { TUI } from "@oh-my-pi/pi-tui";
 import { LoopWatchdog } from "@oh-my-pi/pi-tui/loop-watchdog";
 import {
 	currentLoopPhase,
@@ -8,6 +9,7 @@ import {
 	resetLoopPhaseWindow,
 	takeLoopPhaseAttribution,
 } from "@oh-my-pi/pi-utils";
+import { VirtualTerminal } from "./virtual-terminal";
 
 /**
  * Contract: LoopWatchdog turns event-loop lag into exactly one
@@ -54,6 +56,35 @@ afterEach(() => {
 });
 
 describe("LoopWatchdog", () => {
+	test("attributes completed TUI input and render work to separate late windows", () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const { wd, setNow, fireTick } = harness();
+		const tui = new TUI(new VirtualTerminal(80, 24));
+		tui.addInputListener(() => {
+			setNow(600);
+			return { consume: true };
+		});
+		tui.addChild({
+			render: () => {
+				setNow(1420);
+				return ["frame"];
+			},
+		});
+
+		wd.start();
+		tui.injectDebugInput("a");
+		fireTick(); // deadline 250
+		setNow(850);
+		fireTick(); // recovery; next deadline 1100
+		tui.renderNow();
+		fireTick();
+		expect(warn.mock.calls).toEqual([
+			["ui.loop-blocked", expect.objectContaining({ phase: "ui.input", phaseMs: 350 })],
+			["ui.loop-blocked", expect.objectContaining({ phase: "ui.render", phaseMs: 320 })],
+		]);
+		expect(currentLoopPhase()).toBeUndefined();
+	});
+
 	test("logs a named late-window phase with its duration and the rounded overshoot", () => {
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const { wd, setNow, fireTick } = harness();

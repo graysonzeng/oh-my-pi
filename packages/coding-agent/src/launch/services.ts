@@ -7,7 +7,7 @@ import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { getDaemonRuntimeDir, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { type DaemonBrokerClient, daemonClientForProject } from "./client";
 import { canonicalProjectDir } from "./paths";
-import type { DaemonOperation, DaemonRpcResult } from "./protocol";
+import { type DaemonOperation, type DaemonRpcResult, parseReadyConditions } from "./protocol";
 import { renderTerminalOutputIsolated } from "./terminal-output-worker-client";
 import type { ToolSession } from "../tools";
 import { resolveToCwd } from "../tools/path-utils";
@@ -212,6 +212,17 @@ function serviceDirectory(cwd: string | undefined, sessionCwd: string): string {
 	return path.isAbsolute(requested) ? requested : resolveToCwd(requested, sessionCwd);
 }
 
+export function normalizeServiceReady(ready?: ServiceReady): ServiceReady | undefined {
+	if (!ready) return undefined;
+	const conditions = parseReadyConditions({ log: ready.log?.trim(), port: ready.port });
+	if (!conditions) return undefined;
+	return {
+		...conditions,
+		host: ready.host?.trim() || undefined,
+		timeout: Number.isFinite(ready.timeout) ? ready.timeout : undefined,
+	};
+}
+
 /**
  * Start a session-owned daemon and wait for its requested readiness condition.
  * `readyInterrupt` ends only the readiness wait, after the broker acknowledged
@@ -232,10 +243,7 @@ export async function startService(
 	if (!cfgLaunchEnabled.get(session.settings)) throw new ToolError("Service launch is disabled in this session.");
 	if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/.test(params.name))
 		throw new ToolError("Service name must be 1-48 letters, numbers, dots, underscores, or hyphens");
-	const ready = params.ready;
-	if (ready?.port !== undefined && (!Number.isInteger(ready.port) || ready.port < 1 || ready.port > 65_535))
-		throw new ToolError("ready.port must be an integer from 1 to 65535");
-	if (ready && !ready.log && ready.port === undefined) throw new ToolError("ready requires log or port");
+	const ready = normalizeServiceReady(params.ready);
 	if (ready?.log) {
 		try {
 			new RegExp(ready.log, "u");

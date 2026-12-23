@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Added input and render phase attribution to event-loop stall diagnostics.
+
 ## [18.20.1] - 2026-11-14
 
 ### Added

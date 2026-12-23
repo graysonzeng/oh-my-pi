@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Ignored empty readiness probes on background commands and services while rejecting ports outside 1–65535.
+- Reduced discovery noise when optional local model servers refuse connections.
+
 ## [18.20.1] - 2026-11-14
 
 ### Added
