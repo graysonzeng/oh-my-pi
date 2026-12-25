@@ -90,17 +90,17 @@ Last updated: 2026-12-25 (Asia/Shanghai).
 
 | Item | Verified value |
 |---|---|
-| Source commit | `f624496f87` (branch `workflow`, pushed to `origin/workflow`), built with Bun 1.4.4 from `/Users/sheng/tencent/oh-my-pi`; no uncommitted changes under `packages/` or `crates/`. |
-| Package version | `omp/18.20.1` |
+| Source commit | `0d37916dd7` (branch `workflow`, pushed to `origin/workflow`; merge of `origin/main` `99c85c3874` [19.8.4] and `origin/workflow` `ae7d271e10`), built with Bun 1.4.4 from `/Users/sheng/tencent/oh-my-pi`; no uncommitted tracked changes under `packages/` or `crates/`. |
+| Package version | `omp/19.8.4` |
 | Artifact | `packages/coding-agent/dist/omp` |
-| Installed path | `/Users/sheng/.local/bin/omp` |
-| SHA-256 | `a968997ebab4f6198f605672196693f4315f5fcf4da7b585989340628b431294` |
-| Native SHA-256 | `ea73a748eeaa045bff032c92a60c97576ddca45be3fb8339b227bafe32ca32e2` (`packages/natives/native/pi_natives.darwin-arm64.node`, existing 2026-11-22 build, not rebuilt) |
-| Rollback backup | `/Users/sheng/.local/bin/omp.pre-local-build.20261225` (`242e75fd14cbf7be353ffe34ff1a2a6409f2b24422cd5759ce2cb2a36c9d01a1`, previous `omp/18.20.1` installed 2026-12-23) |
+| Installed path | `/Users/sheng/.local/bin/omp` (default `PATH`; `~/.bun/bin/omp` remains a dev-launcher symlink to this checkout's `packages/coding-agent/scripts/omp`) |
+| SHA-256 | `5082c9ffb385bb523a7b3f4fa37c46bb2227932d796a947d52747583b7166ca2` |
+| Native SHA-256 | `e0763dc755bbe53f529e42b8fcc0dc7668040afd03f1abeddc5f29307f3e73e4` (`packages/natives/native/pi_natives.darwin-arm64.node`, rebuilt for `19.8.4` with `bun --cwd=packages/natives run build`) |
+| Rollback backup | `/Users/sheng/.local/bin/omp.pre-local-build.20261225-1984` (`a968997ebab4f6198f605672196693f4315f5fcf4da7b585989340628b431294`, previous `omp/18.20.1`) |
 | Artifact type | adhoc-signed arm64 Mach-O executable |
-| Gates | root `bun check` exit 0; `cost-gate-skill-description` and `skill-descriptions-xdg` tests 28 pass, 2 fail (both model-selection cases also fail on `cc9242658e` without the change, run with Bun 1.3.14); production binary build; artifact version/`--help`/`stats --summary`/type/signature/checksum/`--smoke-test`; staged install signature; installed path/type/version/checksum/`--smoke-test`; installed `omp -p` returned a live model reply |
+| Gates | `OMP_FORCE_RUST_TASKS=1 bun check` exit 0 (`oxlint` 53 warnings / 0 errors, `oxfmt` clean, `check:ts` 12.51s, `check:rs` 30.46s); Phase 2 `bun run test:rs` 8,993 pass / 3 fail / 6 skip (`entr::watching::postponing_waits_for_the_first_change`, `git::guard::tests::a_finished_rebase_is_not_a_conflict`, `a_suspended_loop_takes_the_rest_of_the_loop_with_it`); Phase 2b 15-file spot check 322 pass / 3 skip / 0 fail (`review.test.ts` re-run 45 pass / 0 fail); Round-2 `neon-review` APPROVE (0 `[Blocking]`); Phase 3 on `4b8435711c` 11/11 E2E + 4/4 ablations RED & restored; Round-2 incremental E2E on `0d37916dd7` PASS (`--version`/`--smoke-test`/`codesign`/live `-p`/live `--mode json` + `read`; 4 targeted test files 73 pass / 2 fail on known upstream 19.8.4 `read-pagination-fidelity.test.ts` `:84`/`:L84`); local native + binary rebuild; artifact `--version`/`--help`/`stats --summary`/type/signature/checksum/`--smoke-test`; staged signature; installed `/Users/sheng/.local/bin/omp` path/type/version/checksum/`--smoke-test`/live `-p` (`OK`) |
 
 The installed checksum matched the build artifact, both artifact and installed
-`--smoke-test` returned `smoke-test: ok`, and the installed command resolved to
-`/Users/sheng/.local/bin/omp` (`omp/18.20.1`). The previous installed command
+`--smoke-test` returned `smoke-test: ok`, and default `PATH` resolved `omp` to
+`/Users/sheng/.local/bin/omp` (`omp/19.8.4`). The previous installed command
 remains available at the rollback path above.
