@@ -90,12 +90,16 @@ Reliability: stop_reason error 87, aborted 36 of 12618 calls. `grok-4.7` subagen
 | Short, well-defined code slices | `task` | grok-4.7 |
 | Concurrency, state machines, cross-module or long multi-step work | `task` with explicit `model` | gpt-6.1-sol |
 | UI work, or Sol blocked twice | `task` with explicit `model` | claude-opus-5.5 |
-| Boilerplate, copy, mechanical edits | `sonic` | grok-4.6 |
+| Boilerplate, mechanical edits | `sonic` | grok-4.6 |
+| Reports, summaries and user-facing copy | `agent-bridge ask --to agy` (background command, not a `task` agent) | gemini-4-neon-high in agy; on failure `task` with claude-opus-5.5 |
 | Whole-repo read-only survey | `scout` | grok-4.7 |
 | Yes/no, choice and scoring questions | `judge` | typesafe/jev-latest |
 
 ### Limits on Grok
-- Effort is at least `high` in every configured role.
+- Effort is at least `high` everywhere, including omp's own small calls. Role suffixes cover only the configured roles, so
+  the Grok entries in `~/.omp/agent/models.yml` also declare
+  `thinking: { mode: effort, efforts: [high, xhigh], requiresEffort: true }`. With that, requests that ask for `low`,
+  `medium` or disabled reasoning are raised to `high`. Without it, "disabled" reaches Grok as `minimal`.
 - Dispatch code work to Grok only when the cause and the change are already known, the files are listed (≤3), steps do not
   depend on each other, one command verifies the result, and about 30 model calls are enough. Otherwise use Sol.
 - A Grok worker stops and reports when the same file fails `edit` twice, the same test still fails after two fixes, a file
@@ -107,7 +111,7 @@ Reliability: stop_reason error 87, aborted 36 of 12618 calls. `grok-4.7` subagen
 Jev answers yes/no, choice and scoring questions. It cannot write text or code. `find`, `unexpected-stop`, `title-drift`,
 `git-stage`, `auto-thinking`, `auto-graph`, `auto-parallel`, `auto-prewalk` and TTSR rules already use it.
 
-| Internal call with fixed low or disabled reasoning | Output | Can Jev replace it? |
+| Internal call that asks for low or disabled reasoning | Output | Can Jev replace it? |
 |---|---|---|
 | `goals/evaluator.ts` | decision plus `evidence`, `next_step`, `blocker_key` | Only the decision; the text still needs a chat model |
 | `edit/auto-repair.ts` (off by default) | repaired code | No |
@@ -117,7 +121,8 @@ Jev answers yes/no, choice and scoring questions. It cannot write text or code. 
 | `annotate/text-summary.ts` | summary | No |
 
 Jev returned 451 "not available" 68 times in this window, on three days (12-08, 12-18, 12-19), so the `judge` chain needs a
-chat-model fallback. That fallback also runs with reasoning disabled (`packages/ai/src/judgment/chat.ts`).
+chat-model fallback. That fallback asks for disabled reasoning (`packages/ai/src/judgment/chat.ts`); on Grok the floor above
+raises it to `high`.
 
 ## Mapping to existing config (no personal machine config)
 `modelRoles` in `~/.omp/agent/config.yml` (`cfgModelRoles`, `config/model-settings.ts`). Bundled agents: `scout.md` →
