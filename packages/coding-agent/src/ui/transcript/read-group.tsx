@@ -26,6 +26,7 @@ import { isUrlLikePath, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspCardStatus, TspPropNode, TspSpan, TspText, TspTone, TspToolProps } from "@oh-my-pi/pi-wire";
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import type { RequestUsage } from "../../modes/view-model/overlays/usage-row";
+import { classifyToolPresentation } from "../../presentation/tool-status";
 import { usageMetrics } from "../overlays/panels/usage-row";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import type { ReadToolDetails } from "../../tools/details/read";
@@ -39,7 +40,7 @@ import type { HubRecentLine } from "../styles/pickers/agent-hub";
 import { type CompactRow, conciseActivityLine, sameToolResult, type ToolPresentation } from "./tool-block";
 
 /** A read's state in the group. */
-export type ReadStatus = "pending" | "success" | "warning" | "error";
+export type ReadStatus = "pending" | "success" | "warning" | "error" | "skipped" | "aborted";
 
 /** One request's usage line, anchored under its last read. */
 export interface ReadUsageRow extends RequestUsage {
@@ -103,12 +104,16 @@ const STATUS_RANK: Record<ReadStatus, number> = {
 	success: 0,
 	pending: 1,
 	warning: 2,
-	error: 3,
+	skipped: 3,
+	aborted: 4,
+	error: 5,
 };
 const STATUS_TONE: Record<ReadStatus, TspTone | undefined> = {
 	success: undefined,
 	pending: "pending",
 	warning: "warning",
+	skipped: "pending",
+	aborted: "error",
 	error: "error",
 };
 
@@ -576,7 +581,12 @@ export class ReadGroup {
 			...(link ? { linkPath: link } : {}),
 			...(suffix ? { correctedFrom: suffix.from } : targets.length > 0 ? { displayPaths: targets } : {}),
 			...(conflicts ? { conflictCount: conflicts } : {}),
-			status: result.isError ? "error" : suffix ? "warning" : "success",
+			status: (() => {
+				const presentation = classifyToolPresentation(result);
+				if (presentation === "skipped") return "skipped";
+				if (presentation === "aborted") return "aborted";
+				return result.isError ? "error" : suffix ? "warning" : "success";
+			})(),
 			result: {
 				content: shown.content,
 				details: shown.details,
@@ -770,6 +780,7 @@ export class ReadGroup {
 		let rank = 0;
 		for (const entry of entries) rank = Math.max(rank, STATUS_RANK[entry.status]);
 		if (rank === STATUS_RANK.error) return "error";
+		if (rank === STATUS_RANK.aborted || rank === STATUS_RANK.skipped) return "cancelled";
 		if (rank === STATUS_RANK.pending) return this.#sealed() ? "cancelled" : "running";
 		return "done";
 	}
@@ -1258,7 +1269,16 @@ function readActivityLine(group: ReadGroup, entry: ReadEntry): HubRecentLine {
 		name: "read",
 		args: entry.args,
 		timestamp: entry.timestamp,
-		status: entry.status === "pending" ? (group.sealed() ? "aborted" : "pending") : error ? "error" : "success",
+		status:
+			entry.status === "pending"
+				? group.sealed()
+					? "aborted"
+					: "pending"
+				: entry.status === "aborted"
+					? "aborted"
+					: error
+						? "error"
+						: "success",
 		...(error ? { error: entryError(entry) } : {}),
 	});
 }

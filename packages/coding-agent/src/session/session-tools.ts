@@ -74,6 +74,7 @@ import {
 	resolveApprovalFromContext,
 	restrictedFolderReason,
 } from "../tools/approval";
+import { type ConsultSelectionHost, isConsultActivationAllowed } from "../tools/consult-model";
 import { getApprovalGrants } from "../tools/approval-cache";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
@@ -104,6 +105,9 @@ import type { ClientBridge } from "./client-bridge";
 import { requestPermissionWithSteering } from "./acp-permission-steering";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
 import { resolveToolWireName } from "../utils/tool-wire-name";
+import { buildToolNamespacesInfo, type ToolNamespacesInfo } from "./code-mode";
+import { resolvePtc, type PtcResolution } from "./ptc";
+import { cfgConsultEnabled, cfgToolsPtcDirectTools, cfgToolsPtcMode } from "../config/workflow-settings";
 import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
@@ -114,6 +118,8 @@ import {
 	cfgExternalThinking,
 	cfgIncludeModelInPrompt,
 	cfgInlineToolDescriptors,
+	cfgProvidersOpenaiCodexCodeMode,
+	cfgProvidersOpenaiCodexCodeModeDirectTools,
 	cfgSkillful,
 	systemPromptTemplatePatterns,
 } from "./settings";
@@ -193,6 +199,10 @@ export interface SessionToolsHost {
 	sessionAgents(): readonly AgentDefinition[];
 	/** Runs a wait for the user's answer, such as an ACP client's permission request. */
 	waitForUser<T>(dialog: () => Promise<T>): Promise<T>;
+	getConsultModelOverride(): string | undefined;
+	setConsultModelOverride(pattern: string | undefined): void;
+	/** Publishes the current Codex Code Mode tool exposure snapshot for turn metadata; undefined clears it. */
+	setCodeModeNamespacesInfo?(info: unknown): void;
 }
 
 /** Registry delta applied by the SDK's settings-gated tool reconcile. */
@@ -240,6 +250,10 @@ interface SessionToolsOptions {
 	createThinkTool?: () => Promise<AgentTool | null>;
 	/** Creates the native `video_read` tool when a model switch lands on a model that supports it. */
 	createVideoReadTool?: () => Promise<AgentTool | null>;
+	/** Creates session_search for session-scoped kill/re-enable after arm invalidation. */
+	createSessionSearchTool?: () => Promise<AgentTool | null>;
+	/** Creates the built-in `consult` tool for session-scoped runtime enablement. */
+	createConsultTool?: () => Promise<AgentTool | null>;
 	builtInToolNames?: Iterable<string>;
 	/**
 	 * Whether a native built-in of this name is still available behind a same-name
@@ -268,6 +282,7 @@ interface SessionToolsOptions {
 	/** Eval-bound names of the construction slate ({@link SessionTools.getEvalBoundToolNames}). */
 	evalBoundToolNames?: Iterable<string>;
 	toolCommands?: ToolCommandState;
+	wrapMcpInstructionActivation?: (tool: AgentTool) => AgentTool;
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
@@ -669,6 +684,8 @@ export class SessionTools {
 	#createVibeTools: (() => AgentTool[]) | undefined;
 	#createThinkTool: SessionToolsOptions["createThinkTool"];
 	#createVideoReadTool: SessionToolsOptions["createVideoReadTool"];
+	#createSessionSearchTool: SessionToolsOptions["createSessionSearchTool"];
+	#createConsultTool: SessionToolsOptions["createConsultTool"];
 	#installedVibeToolNames = new Set<string>();
 	/** An MCP refresh landed while vibe narrowed the active set; vibe exit activates its manager tools. */
 	#vibeDeferredMcpRefresh = false;
@@ -739,6 +756,10 @@ export class SessionTools {
 	/** Enabled mountable tools presented top-level only because `bash`, the command transport, is not enabled. */
 	#transportDemotedNames = new Set<string>();
 	#bindsMcpToEval: SessionToolsOptions["bindsMcpToEval"];
+	/** Wire-name snapshot for the direct Code Mode tools last applied successfully. */
+	#codeModeDirectWireSignature: string | undefined;
+	/** Direct partition of the last applied Code Mode surface; undefined when inactive. */
+	#codeModeDirectToolNames: readonly string[] | undefined;
 	/**
 	 * Tool command names the current base system prompt renders in its catalog
 	 * (the last rebuild's {@link BuildSystemPromptResult.toolCommandCatalogNames}). Consulted
@@ -782,6 +803,7 @@ export class SessionTools {
 		settings: this.#host.settings,
 		localProtocolOptions: this.#host.localProtocolOptions(),
 	});
+	#wrapMcpInstructionActivation: SessionToolsOptions["wrapMcpInstructionActivation"];
 	#setActiveToolNames: SessionToolsOptions["setActiveToolNames"];
 	#ensureGoalRegistered: SessionToolsOptions["ensureGoalRegistered"];
 	#reconcileSettingsGatedTools: SessionToolsOptions["reconcileSettingsGatedTools"];
@@ -819,6 +841,8 @@ export class SessionTools {
 		this.#createVibeTools = options.createVibeTools;
 		this.#createThinkTool = options.createThinkTool;
 		this.#createVideoReadTool = options.createVideoReadTool;
+		this.#createSessionSearchTool = options.createSessionSearchTool;
+		this.#createConsultTool = options.createConsultTool;
 		this.#builtInToolNames = new Set(options.builtInToolNames ?? []);
 		this.#hasNativeTool = options.hasNativeTool;
 		this.#mcpManagerToolNames = new Set(options.mcpManagerToolNames ?? []);
@@ -839,6 +863,7 @@ export class SessionTools {
 		this.#getMcpServerInstructions = options.getMcpServerInstructions;
 		this.#bindsMcpToEval = options.bindsMcpToEval;
 		this.#mcpNamespaceThreshold = options.mcpNamespaceThreshold;
+		this.#wrapMcpInstructionActivation = options.wrapMcpInstructionActivation;
 		this.#toolCommands = options.toolCommands;
 		if (this.#toolCommands && this.#toolCommands.tools !== this.#toolRegistry) {
 			throw new Error("tool command state must reference the canonical session tool map");
@@ -1327,6 +1352,21 @@ export class SessionTools {
 	 * routes exact-name matches ahead of wire aliases — so a registered non-built-in
 	 * tool with that name wins and the alias no longer counts as built-in.
 	 */
+	getCodeModeDirectToolNames(): readonly string[] | undefined {
+		return this.#codeModeDirectToolNames;
+	}
+
+	#hasCodeModeEvalTransport(): boolean {
+		const evalTool = this.#toolRegistry.get("eval") as
+			| (AgentTool & { supportsCodeModeTransport?: () => boolean })
+			| undefined;
+		if (!evalTool) return false;
+		// A replacement `eval` that cannot state the capability cannot be assumed
+		// to run `tool.<name>()`; demoting the direct surface behind it would
+		// leave every other tool unreachable.
+		return evalTool.supportsCodeModeTransport?.() ?? false;
+	}
+
 	hasBuiltInTool(name: string): boolean {
 		const tool = resolveToolWireName(this.#toolRegistry, name);
 		return tool !== undefined && this.#builtInToolNames.has(tool.name);
@@ -1381,7 +1421,10 @@ export class SessionTools {
 		if (this.#toolRegistryMutationScope.getStore()) return untilAborted(signal, mutation);
 		const serialized = this.#toolRegistryMutationTail.then(() => {
 			signal?.throwIfAborted();
-			return this.#toolRegistryMutationScope.run(true, mutation);
+			return this.#toolRegistryMutationScope.run(true, async () => {
+				await this.#reconcileConsultTool();
+				return mutation();
+			});
 		});
 		const operation = untilAborted(signal, serialized);
 		this.#toolRegistryMutationTail = serialized.then(
@@ -1528,6 +1571,56 @@ export class SessionTools {
 		return resolveEditMode(this.#getEditModeSession());
 	}
 
+	#resolvePtc(model: Model | undefined, enabledToolNames: readonly string[]): PtcResolution {
+		return resolvePtc({
+			provider: model?.provider ?? "",
+			toolMode: (model as { toolMode?: string } | undefined)?.toolMode,
+			ptcMode: cfgToolsPtcMode.get(this.#host.settings),
+			codexMode: cfgProvidersOpenaiCodexCodeMode.get(this.#host.settings),
+			extraDirectTools: cfgToolsPtcDirectTools.get(this.#host.settings),
+			codexExtraDirectTools: cfgProvidersOpenaiCodexCodeModeDirectTools.get(this.#host.settings),
+			enabledToolNames,
+			evalTransportAvailable: this.#hasCodeModeEvalTransport(),
+		});
+	}
+
+	/** Whether a model transition crosses a Code Mode / PTC presentation boundary. */
+	codeModeChangesBetween(previousModel: Model | undefined, nextModel: Model): boolean {
+		const enabledToolNames = this.getEnabledToolNames();
+		const previous = this.#resolvePtc(previousModel, enabledToolNames);
+		const next = this.#resolvePtc(nextModel, enabledToolNames);
+		if (previous.active !== next.active) return true;
+		if (previous.codexNamespaces !== next.codexNamespaces) return true;
+		if (!next.active) return false;
+		if (previous.directToolNames.size !== next.directToolNames.size) return true;
+		for (const name of previous.directToolNames) {
+			if (!next.directToolNames.has(name)) return true;
+		}
+		return false;
+	}
+
+	codeModeDirectWireMetadataChanged(): boolean {
+		if (this.#codeModeDirectWireSignature === undefined) return false;
+		return this.#codeModeDirectWireSignature !== this.#computeCodeModeDirectWireSignature(this.getActiveToolNames());
+	}
+
+	#computeCodeModeDirectWireSignature(toolNames: readonly string[]): string {
+		let signature = "";
+		for (const name of toolNames) {
+			const tool = this.#toolRegistry.get(name);
+			signature += `${name}\u0000${tool?.customWireName ?? name}\u0001`;
+		}
+		return signature;
+	}
+
+	/** Reapplies the enabled set after model or Code Mode setting changes. */
+	reconcileCodeMode(): Promise<void> {
+		// Sample inside the lock: an unlocked sample can race a queued apply and
+		// re-commit a stale slate.
+		return this.runToolRegistryMutation(async () => {
+			await this.#applyActiveToolsByName(this.getEnabledToolNames());
+		});
+	}
 	/** Enabled MCP tools in their current presentation partition. */
 	getSelectedMCPToolNames(): string[] {
 		// Every connected MCP tool is enabled; presentation (top-level vs tool command) is
@@ -1820,6 +1913,7 @@ export class SessionTools {
 		// Special tools are never selected: their presentation follows the command
 		// transport and whether each has something to act on.
 		toolNames = normalizeToolNames(toolNames).filter(name => !SPECIAL_TOOL_NAMES.has(name));
+		const codeMode = this.#resolvePtc(this.#host.model(), toolNames);
 		// Goal mode may have been enabled after session creation, leaving the
 		// registry without `goal`. Register it before resolving the selection so
 		// `#enterGoalMode`'s `[...tools, "goal"]` request is honored instead of
@@ -1887,6 +1981,35 @@ export class SessionTools {
 			}
 		}
 
+		let appliedTools = tools;
+		let appliedNames = validToolNames;
+		let nextCodeModeNamespacesInfo: ToolNamespacesInfo | undefined;
+		if (codeMode.active) {
+			// Tool commands run inside `bash`, so keep `bash` direct while it transports them.
+			if (commandTransportActive && validToolNames.includes("bash")) codeMode.directToolNames.add("bash");
+			appliedTools = tools.filter(tool => codeMode.directToolNames.has(tool.name));
+			appliedNames = validToolNames.filter(name => codeMode.directToolNames.has(name));
+			if (codeMode.codexNamespaces) {
+				nextCodeModeNamespacesInfo = buildToolNamespacesInfo({
+					tools: validToolNames.flatMap(name => {
+						const tool = this.#toolRegistry.get(name);
+						if (!tool) return [];
+						return [
+							{
+								name,
+								customWireName: tool.customWireName,
+								loadMode: "loadMode" in tool && typeof tool.loadMode === "string" ? tool.loadMode : undefined,
+								mcpServerName:
+									"mcpServerName" in tool && typeof tool.mcpServerName === "string"
+										? tool.mcpServerName
+										: undefined,
+							},
+						];
+					}),
+					directToolNames: codeMode.directToolNames,
+				});
+			}
+		}
 		const previousMounted = new Set(this.#toolCommands?.mountedNames ?? []);
 		const previousPresented = this.#livePresentedMounts();
 		const previousActiveToolNames = this.getActiveToolNames();
@@ -1897,7 +2020,7 @@ export class SessionTools {
 		this.#evalBoundNames = evalBound;
 		this.#transportDemotedNames = transportDemotedNames;
 		this.#setMountedNames(mountNames);
-		this.#setActiveToolNames?.(validToolNames);
+		this.#setActiveToolNames?.(appliedNames);
 
 		// Executable tools follow live state at once; the wire head only moves at a fold.
 		const candidate = this.#derivePromptSurface();
@@ -1906,7 +2029,7 @@ export class SessionTools {
 			return tool ? [tool] : [];
 		});
 		const signature = this.#promptSurfaceScope.run(candidate, () =>
-			this.#computeAppliedToolSignature(validToolNames, tools, mountedTools),
+			this.#computeAppliedToolSignature(appliedNames, appliedTools, mountedTools),
 		);
 		const changed = signature !== this.#headSignature;
 		// `context.applyToolChangesImmediately` trades the cached prefix for tools that apply at once,
@@ -1944,9 +2067,17 @@ export class SessionTools {
 
 		this.#notifyToolCommandMountDelta(previousPresented);
 		const currentTools = this.#host.agent.state.tools;
-		if (currentTools.length !== tools.length || currentTools.some((tool, index) => tool !== tools[index])) {
-			this.#host.agent.setTools(tools);
+		if (
+			currentTools.length !== appliedTools.length ||
+			currentTools.some((tool, index) => tool !== appliedTools[index])
+		) {
+			this.#host.agent.setTools(appliedTools);
 		}
+		this.#codeModeDirectToolNames = codeMode.active ? appliedNames : undefined;
+		this.#codeModeDirectWireSignature = codeMode.active
+			? this.#computeCodeModeDirectWireSignature(appliedNames)
+			: undefined;
+		this.#host.setCodeModeNamespacesInfo?.(nextCodeModeNamespacesInfo);
 		this.#host.agent.setStandbyTools(standbyTools(this.#toolRegistry, validToolNames));
 		if (rendered) {
 			this.#commitHead(rendered, foldCause ?? "roster");
@@ -3121,6 +3252,21 @@ export class SessionTools {
 	}
 
 	/**
+	 * Session-scoped enable/disable for the private `think` scratchpad tool.
+	 *
+	 * Enabling constructs the tool once and refreshes the model's tool contract;
+	 * disabling removes it from the active set while preserving its registry entry.
+	 *
+	 * @returns false when enabling was requested but this session cannot build the tool.
+	 */
+	setThinkToolEnabled(enabled: boolean): Promise<boolean> {
+		return this.#setGatedToolActive(
+			"think",
+			enabled && supportsExternalThinking(this.#host.model()),
+			this.#createThinkTool,
+		);
+	}
+	/**
 	 * Reconciles the private `think` scratchpad with the `externalThinking`
 	 * setting and the active model. Enabling constructs the tool once;
 	 * disabling removes it from the active set but keeps its registry entry.
@@ -3170,6 +3316,128 @@ export class SessionTools {
 				await this.#applyActiveToolsByName([...active, name]);
 			}
 			return true;
+		});
+	}
+	async setSessionSearchToolEnabled(enabled: boolean): Promise<boolean> {
+		return this.runToolRegistryMutation(async () => {
+			const active = this.getEnabledToolNames();
+			if (!enabled) {
+				if (active.includes("session_search")) {
+					await this.#applyActiveToolsByName(active.filter(name => name !== "session_search"));
+				}
+				return true;
+			}
+			if (!this.#toolRegistry.has("session_search")) {
+				const tool = await this.#createSessionSearchTool?.();
+				if (tool?.name !== "session_search") return false;
+				const wrapped = this.#wrapRuntimeTool(tool);
+				this.#toolRegistry.set(wrapped.name, wrapped);
+				this.#builtInToolNames.add(wrapped.name);
+			}
+			if (!active.includes("session_search")) {
+				await this.#applyActiveToolsByName([...active, "session_search"]);
+			}
+			return true;
+		});
+	}
+
+	/** Explicit session toggle; automatic same-model pauses preserve this intent. */
+	setConsultToolEnabled(enabled: boolean): Promise<boolean> {
+		return this.runToolRegistryMutation(() => this.#setConsultToolEnabled(enabled));
+	}
+
+	async #setConsultToolEnabled(enabled: boolean): Promise<boolean> {
+		if (enabled && this.#host.agentKind() !== "main") return false;
+		cfgConsultEnabled.override(this.#host.settings, enabled);
+		if (!enabled) {
+			const active = this.getEnabledToolNames();
+			if (active.includes("consult")) {
+				await this.#applyActiveToolsByName(active.filter(name => name !== "consult"));
+			}
+			return true;
+		}
+		return this.#reconcileConsultTool();
+	}
+
+	/** Re-evaluate availability without changing the user's enabled setting. */
+	reconcileConsultTool(): Promise<boolean> {
+		// No-op fast path: never queue behind an in-flight roster rebuild (a prompt
+		// awaits this) when consult is neither wanted nor active.
+		if (!this.#consultShouldBeActive() && !this.getEnabledToolNames().includes("consult")) {
+			return Promise.resolve(this.#host.agentKind() === "main");
+		}
+		return this.runToolRegistryMutation(() => this.#reconcileConsultTool());
+	}
+
+	#consultSelectionHost(): ConsultSelectionHost {
+		return {
+			settings: this.#host.settings,
+			modelRegistry: this.#host.modelRegistry,
+			getConsultModelOverride: () => this.#host.getConsultModelOverride(),
+			getActiveModel: () => this.#host.model(),
+		};
+	}
+
+	async #reconcileConsultTool(): Promise<boolean> {
+		if (this.#consultShouldBeActive()) {
+			return this.#setConsultToolActive();
+		}
+		const active = this.getEnabledToolNames();
+		if (active.includes("consult")) {
+			await this.#applyActiveToolsByName(active.filter(name => name !== "consult"));
+		}
+		// A same-model/disabled pause is a successful no-op; a session that can
+		// never host consult (subagent) reports unavailability.
+		return this.#host.agentKind() === "main";
+	}
+
+	#consultShouldBeActive(): boolean {
+		if (cfgConsultEnabled.get(this.#host.settings) !== true) return false;
+		if (this.#host.agentKind() !== "main") return false;
+		return isConsultActivationAllowed(this.#consultSelectionHost());
+	}
+
+	async #setConsultToolActive(): Promise<boolean> {
+		const active = this.getEnabledToolNames();
+		if (!this.#toolRegistry.has("consult")) {
+			const tool = await this.#createConsultTool?.();
+			if (tool?.name !== "consult") {
+				logger.warn("consult tool could not be created", {
+					model: this.#host.model()?.id,
+				});
+				return false;
+			}
+			// The primary model can switch while the async factory awaits. Re-check
+			// the same-model pause before touching the registry so a tool built
+			// under a permissive model never re-enters the surface under a
+			// same-model primary.
+			if (!this.#consultShouldBeActive()) return true;
+			const wrapped = this.#wrapRuntimeTool(tool);
+			this.#toolRegistry.set(wrapped.name, wrapped);
+			this.#builtInToolNames.add(wrapped.name);
+		}
+		if (!active.includes("consult")) {
+			await this.#applyActiveToolsByName([...active, "consult"]);
+		}
+		return true;
+	}
+
+	/**
+	 * Session-scoped `/consult <model>` override. Setting one activates consult
+	 * for this session (overriding `consult.enabled`), then defers to the same
+	 * reconcile gate: an override targeting the active primary pauses the tool
+	 * instead of exposing a call that can only fail `same_model`.
+	 */
+	setConsultModelOverride(pattern: string | undefined): Promise<boolean> {
+		return this.runToolRegistryMutation(async () => {
+			if (pattern !== undefined && this.#host.agentKind() !== "main") {
+				return false;
+			}
+			this.#host.setConsultModelOverride(pattern);
+			if (pattern !== undefined) {
+				cfgConsultEnabled.override(this.#host.settings, true);
+			}
+			return this.#reconcileConsultTool();
 		});
 	}
 
@@ -3488,7 +3756,10 @@ export class SessionTools {
 			const wrapped = wrapToolWithMetaNotice(
 				CustomToolAdapter.wrap(customTool, this.#getCustomToolContext) as AgentTool,
 			);
-			return (extensionRunner ? new ExtensionToolWrapper(wrapped, extensionRunner) : wrapped) as AgentTool;
+			const activationWrapped = this.#wrapMcpInstructionActivation?.(wrapped) ?? wrapped;
+			return (
+				extensionRunner ? new ExtensionToolWrapper(activationWrapped, extensionRunner) : activationWrapped
+			) as AgentTool;
 		});
 		const managerToolSet = new Set(managerTools);
 		const reconciledTools = deduplicateMCPToolsByName([...this.#extensionMcpTools.values(), ...managerTools]);

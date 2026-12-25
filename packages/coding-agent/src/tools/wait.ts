@@ -6,10 +6,12 @@ import {
 	type AgentToolUpdateCallback,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
-import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
+import * as os from "node:os";
+import { formatDuration, logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../irc/bus";
 import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
+import { shortenPath } from "../utils/render-utils";
 import waitDescription from "../prompts/tools/wait.md" with { type: "text" };
 import waitElapsedTemplate from "../prompts/tools/wait-elapsed.md" with { type: "text" };
 import waitIdleTemplate from "../prompts/tools/wait-idle.md" with { type: "text" };
@@ -126,7 +128,12 @@ function handOffMail(messaging: WaitMessaging, woke?: IrcMessage): Promise<void>
 	const bus = IrcBus.global();
 	const mail = woke ? [woke] : [];
 	for (let msg = bus.take(messaging.senderId); msg; msg = bus.take(messaging.senderId)) mail.push(msg);
-	if (mail.length === 0) return inbox.hasIrcInterrupts() ? Promise.resolve() : undefined;
+	if (mail.length === 0) {
+		// interrupt:true mail is on the interrupt queue; ordinary directs (workflow)
+		// park as asides and must still end a wait immediately without riding in its result.
+		const queued = inbox.hasIrcInterrupts() || inbox.hasIrcAsides?.() === true;
+		return queued ? Promise.resolve() : undefined;
+	}
 	// Bus ids are snowflakes: they order messages sent within one millisecond.
 	mail.sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 	return (async () => {
@@ -427,11 +434,11 @@ function skipLateRead(error: unknown, what: string): void {
  * blocks on agents (subagents' jobs, the agents asked, the parent), a wait
  * holds on them in `AgentAwaits`, which their own waits and turn ends read.
  * With nothing new, a wait returns after a short first window and a long window
- * for back-to-back waits. The interactive session's job waits and jobs that have
- * already spent their foreground window start long. A job or service wait follows
- * `wait.idleTimeout` instead when set: one fixed window, or (`none`) no window,
- * blocking until a job or service finishes, a message arrives, or the call is
- * interrupted. A
+ * for back-to-back waits. The interactive session's job waits, jobs that have
+ * already spent their foreground window, and a lone wait watching only task
+ * jobs start long. A job or service wait follows `wait.idleTimeout` instead
+ * when set: one fixed window, or (`none`) no window, blocking until a job or
+ * service finishes, a message arrives, or the call is interrupted. A
  * direct message arriving mid-wait ends any wait. Messages never ride in the wait's result: each one
  * reaches the caller as a user turn right after it (see `handOffMail`).
  * A progress note, or a broadcast leg from a peer, asks the caller nothing, so
@@ -485,7 +492,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		_params: typeof waitSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<CoordinationDetails>,
@@ -627,6 +634,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			}
 		}
 		return this.#blockUntilWake({
+			toolCallId,
 			jobs,
 			waited,
 			manager,
@@ -646,6 +654,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	 * With neither jobs nor a service, the block is a reply wait: it also ends once no agent asked can still reply.
 	 */
 	async #blockUntilWake(args: {
+		toolCallId: string;
 		jobs: AsyncJob[];
 		/** See {@link waitedJobs}; `jobs` are its running ones. */
 		waited: AsyncJob[];
@@ -684,9 +693,14 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				const current = manager?.getJob(watched.id);
 				return current && current.generation === watched.generation && current.ownerId === reader ? [current] : [];
 			});
+		const loneTaskOnly =
+			isOnlyCallOfTurn(this.session, args.toolCallId) &&
+			waited.length > 0 &&
+			!serviceRunning &&
+			waited.every(job => job.type === "task");
 		manager?.watchJobs(watchedIds);
 		const replyWait = messaging !== undefined && waited.length === 0 && !serviceRunning;
-		const span = this.#idleSpan(replyWait, streak, waited);
+		const span = this.#idleSpan(replyWait, streak, waited, loneTaskOnly);
 		const serviceAbort = new AbortController();
 		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
 		const initialReplies = replyWait ? pendingReplies(messaging) : undefined;
@@ -966,7 +980,12 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	 * parent wait always takes the ladder, since it also ends once no agent asked
 	 * can still answer.
 	 */
-	#idleSpan(replyWait: boolean, streak: IdleStreak | undefined, jobs: readonly AsyncJob[]): IdleSpan | undefined {
+	#idleSpan(
+		replyWait: boolean,
+		streak: IdleStreak | undefined,
+		jobs: readonly AsyncJob[],
+		loneTaskOnly = false,
+	): IdleSpan | undefined {
 		const idleTimeout = replyWait ? "ladder" : waitIdleTimeout.get(this.session.settings);
 		if (idleTimeout === "none") return undefined;
 		if (idleTimeout !== "ladder") return { ms: idleTimeout, topMs: idleTimeout, kind: "fixed" };
@@ -978,7 +997,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			job.foregroundWindowSpent = false;
 			tookCredit = true;
 		}
-		const long = Boolean(streak) || (this.#endTurn && jobs.length > 0) || tookCredit;
+		const long = Boolean(streak) || (this.#endTurn && jobs.length > 0) || tookCredit || loneTaskOnly;
 		const topMs = waitTopMs(this.session.getPromptCacheEntry?.());
 		return { ms: long ? topMs : WAIT_SHORT_MS, topMs, kind: long ? "long" : "short" };
 	}
@@ -1021,4 +1040,198 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		});
 		return { ...result, content: [...result.content, { type: "text", text: notice }] };
 	}
+}
+
+function isOnlyCallOfTurn(session: ToolSession, toolCallId: string): boolean {
+	const messages = session.getContextMessages?.() ?? [];
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message.role !== "assistant") continue;
+		let calls = 0;
+		let found = false;
+		for (const block of message.content) {
+			if (block.type !== "toolCall") continue;
+			calls++;
+			found ||= block.id === toolCallId;
+		}
+		return found && calls === 1;
+	}
+	return false;
+}
+
+/** Observed execution phase from real streaming events. "model" never claims the request was sent. */
+export type LiveActivityPhase = "working" | "model" | "thinking" | "responding" | "tool";
+
+/** Compact gist shared by the subagent HUD and proc:// job rows. */
+export interface LiveActivity {
+	tool?: string;
+	last?: boolean;
+	detail?: string;
+	elapsedMs?: number;
+	phase?: LiveActivityPhase;
+	idleMs?: number;
+	retryState?: { attempt: number; maxAttempts: number; delayMs?: number };
+	retryFailure?: { attempt?: number; errorMessage?: string };
+}
+
+const CURRENT_TOOL_ELAPSED_MS = 5000;
+const IDLE_HINT_THRESHOLD_MS = 10_000;
+
+const PHASE_LABELS: Record<Exclude<LiveActivityPhase, "tool">, string> = {
+	working: "working",
+	model: "waiting on model",
+	thinking: "thinking",
+	responding: "responding",
+};
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	// Progress snapshots are plain objects; individual fields stay unknown until checked.
+	return value as Record<string, unknown>;
+}
+
+function asPhase(value: unknown): LiveActivityPhase | undefined {
+	if (value === "working" || value === "model" || value === "thinking" || value === "responding" || value === "tool") {
+		return value;
+	}
+	return undefined;
+}
+
+function numberField(record: Record<string, unknown>, key: string): number | undefined {
+	const value = record[key];
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function asTrimmedString(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function shortenHomePathsInText(text: string): string {
+	const home = os.homedir();
+	if (!home || text.length === 0 || !text.includes(home)) return text;
+	return text.replaceAll(home, () => shortenPath(home, home));
+}
+
+/**
+ * Compact live gist from an agent progress snapshot. Timestamps are never invented:
+ * `idleMs` stays absent until a real `lastActivityAtMs` was observed. Terminal snapshots
+ * are not running activity. `currentTool` is in-flight; `recentTools` only surface as `last`.
+ */
+export function liveActivityFromProgress(record: unknown, now: number): LiveActivity | undefined {
+	const progressRecord = asRecord(record);
+	if (!progressRecord) return undefined;
+	const status = progressRecord.status;
+	if (status === "completed" || status === "failed" || status === "aborted") return undefined;
+
+	const phase = asPhase(progressRecord.activityPhase);
+	const currentTool = asTrimmedString(progressRecord.currentTool);
+	const recentTools = Array.isArray(progressRecord.recentTools) ? progressRecord.recentTools : [];
+	const recentRecord = asRecord(recentTools[0]);
+	const recentTool = asTrimmedString(recentRecord?.tool);
+	const tool = currentTool ?? recentTool;
+	const isHistory = currentTool === undefined && recentTool !== undefined;
+
+	let retryState: LiveActivity["retryState"];
+	const retry = asRecord(progressRecord.retryState);
+	if (retry) {
+		const attempt = numberField(retry, "attempt");
+		const maxAttempts = numberField(retry, "maxAttempts");
+		const delayMs = numberField(retry, "delayMs");
+		if (attempt !== undefined && maxAttempts !== undefined) {
+			retryState = { attempt, maxAttempts, ...(delayMs !== undefined && delayMs > 0 ? { delayMs } : {}) };
+		}
+	}
+	let retryFailure: LiveActivity["retryFailure"];
+	const failure = asRecord(progressRecord.retryFailure);
+	if (failure) {
+		const attempt = numberField(failure, "attempt");
+		const errorMessage = asTrimmedString(failure.errorMessage);
+		if (attempt !== undefined || errorMessage !== undefined) {
+			retryFailure = { ...(attempt !== undefined ? { attempt } : {}), ...(errorMessage ? { errorMessage } : {}) };
+		}
+	}
+
+	const lastActivityAtMs = numberField(progressRecord, "lastActivityAtMs");
+	if (!phase && !tool && !retryState && !retryFailure && lastActivityAtMs === undefined) return undefined;
+
+	const lastIntent = asTrimmedString(progressRecord.lastIntent);
+	const args = currentTool ? asTrimmedString(progressRecord.currentToolArgs) : asTrimmedString(recentRecord?.args);
+	const detail = phase && phase !== "tool" && !currentTool ? lastIntent : (lastIntent ?? args);
+
+	let elapsedMs: number | undefined;
+	if (currentTool) {
+		const startMs = numberField(progressRecord, "currentToolStartMs");
+		if (startMs !== undefined) {
+			const elapsed = now - startMs;
+			if (elapsed > CURRENT_TOOL_ELAPSED_MS) elapsedMs = elapsed;
+		}
+	}
+	let idleMs: number | undefined;
+	if (lastActivityAtMs !== undefined && elapsedMs === undefined) {
+		const idle = now - lastActivityAtMs;
+		if (idle > 0) idleMs = idle;
+	}
+
+	return {
+		...(phase ? { phase } : {}),
+		...(tool ? { tool, ...(isHistory ? { last: true } : {}) } : {}),
+		...(detail ? { detail } : {}),
+		...(elapsedMs !== undefined ? { elapsedMs } : {}),
+		...(idleMs !== undefined ? { idleMs } : {}),
+		...(retryState ? { retryState } : {}),
+		...(retryFailure ? { retryFailure } : {}),
+	};
+}
+
+function activityGist(activity: LiveActivity): string {
+	if (activity.phase && activity.phase !== "tool") return PHASE_LABELS[activity.phase];
+	if (activity.tool) return activity.last ? `last ${activity.tool}` : activity.tool;
+	if (activity.phase === "tool") return "running a tool";
+	return PHASE_LABELS.working;
+}
+
+function activityTiming(activity: LiveActivity): string | undefined {
+	if (activity.idleMs !== undefined && activity.idleMs >= IDLE_HINT_THRESHOLD_MS) {
+		return `${formatDuration(activity.idleMs)} no new events`;
+	}
+	if (activity.elapsedMs !== undefined) return formatDuration(activity.elapsedMs);
+	return undefined;
+}
+
+/** Theme-free roster line for proc:// and other plain-text surfaces. */
+export function formatPlainLiveActivity(activity: LiveActivity): string {
+	if (activity.retryState) {
+		const delay = activity.retryState.delayMs;
+		const base = `retry ${activity.retryState.attempt}/${activity.retryState.maxAttempts}`;
+		return delay !== undefined ? `${base} · retrying in ${formatDuration(delay)}` : base;
+	}
+	if (activity.retryFailure) {
+		return activity.retryFailure.errorMessage ? `blocked: ${activity.retryFailure.errorMessage}` : "blocked";
+	}
+	const timing = activityTiming(activity);
+	const detail = activity.detail ? shortenHomePathsInText(activity.detail) : undefined;
+	return [activityGist(activity), detail, timing].filter(part => part !== undefined && part.length > 0).join(" · ");
+}
+
+/** Plain activity line for one task progress payload (record or progress array). */
+export function formatJobLiveActivity(progress: unknown, jobId: string, now: number): string | undefined {
+	let record: unknown = progress;
+	if (Array.isArray(progress)) {
+		let fallback: unknown;
+		for (const item of progress) {
+			const itemRecord = asRecord(item);
+			if (!itemRecord) continue;
+			if (!fallback) fallback = item;
+			if (itemRecord.id === jobId) {
+				record = item;
+				fallback = undefined;
+				break;
+			}
+		}
+		if (fallback) record = fallback;
+	}
+	const activity = liveActivityFromProgress(record, now);
+	return activity ? formatPlainLiveActivity(activity) : undefined;
 }

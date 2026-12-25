@@ -611,4 +611,45 @@ describe("write resolves conflicts via conflict://N", () => {
 		await write("conflict://*", "@ours");
 		expect(await file("bulk.ts")).toBe("\uFEFFa-ours\nmiddle\nb-ours\ntail\n");
 	});
+
+	it("still resolves an allowed-file conflict when workflow write policy is installed", async () => {
+		const { read, write, file } = await setup(
+			{ "src.ts": TWO_WAY },
+			{ workflowWritePolicy: { repoRoot: tempDir, forbiddenPaths: ["package.json"] } },
+		);
+
+		await read("src.ts");
+		const result = await write("conflict://1", "@theirs");
+
+		expect(result).toContain("Resolved conflict #1");
+		expect(await file("src.ts")).toBe("line 1\nnewApi(x)\nline N\n");
+	});
+
+	it("rejects a forbidden file resolved through conflict:// without mutating it", async () => {
+		const { read, write, file, history } = await setup(
+			{ "package.json": TWO_WAY },
+			{ workflowWritePolicy: { repoRoot: tempDir, forbiddenPaths: ["package.json"] } },
+		);
+
+		await read("package.json");
+		await expect(write("conflict://1", "@ours")).rejects.toThrow(/Policy violation: workflow_path_forbidden/);
+		expect(await file("package.json")).toBe(TWO_WAY);
+		expect(history()?.get(1)).toBeDefined();
+	});
+
+	it("rejects mixed bulk conflict://* before writing any file when one target is forbidden", async () => {
+		const { read, write, file, history } = await setup(
+			{ "allowed.ts": TWO_WAY, "package.json": TWO_WAY },
+			{ workflowWritePolicy: { repoRoot: tempDir, forbiddenPaths: ["package.json"] } },
+		);
+
+		await read("allowed.ts");
+		await read("package.json");
+		expect(history()?.entries()).toHaveLength(2);
+
+		await expect(write("conflict://*", "@ours")).rejects.toThrow(/Policy violation: workflow_path_forbidden/);
+		expect(await file("allowed.ts")).toBe(TWO_WAY);
+		expect(await file("package.json")).toBe(TWO_WAY);
+		expect(history()?.entries()).toHaveLength(2);
+	});
 });

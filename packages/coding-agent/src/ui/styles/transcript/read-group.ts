@@ -73,7 +73,12 @@ function title(cx: PaintContext): string {
 function previewRows(cx: PaintContext, preview: ReadTermPreview, width: number): string[] {
 	const theme = cx.theme;
 	const head = preview.head.path ? `Read ${readPath(cx, preview.head)}` : "Read";
-	const status = preview.status === "success" ? "complete" : preview.status;
+	const status =
+		preview.status === "success"
+			? "complete"
+			: preview.status === "skipped" || preview.status === "aborted"
+				? "pending"
+				: preview.status;
 	const rows = preview.markdown
 		? markdownCellRows(
 				cx,

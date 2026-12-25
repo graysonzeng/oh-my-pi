@@ -162,7 +162,7 @@ async function asOlderRecord(sessionFile: string): Promise<number> {
 }
 
 it("stores the effort hint clamped to task.maxEffort at the spawn", async () => {
-	const run = await spawnSubagent("Hinted", "hi");
+	const run = await spawnSubagent("Hinted", Effort.High);
 	try {
 		expect(run.live.configuredThinkingLevel()).toBe(Effort.Low);
 		await run.park();
@@ -176,7 +176,7 @@ it("stores the effort hint clamped to task.maxEffort at the spawn", async () => 
 it.each(REVIVES)(
 	"holds a live effort change to task.maxEffort %s",
 	async when => {
-		const run = await spawnSubagent("Hinted", "hi");
+		const run = await spawnSubagent("Hinted", Effort.High);
 		try {
 			const session = await run.revive(when);
 			expect(session.configuredThinkingLevel()).toBe(Effort.Low);
@@ -196,7 +196,7 @@ it.each(REVIVES)(
 it.each(REVIVES)(
 	"holds a retry fallback's explicit level to task.maxEffort (%s)",
 	async when => {
-		const run = await spawnSubagent("Hinted", "hi", {
+		const run = await spawnSubagent("Hinted", Effort.High, {
 			"retry.enabled": true,
 			"retry.baseDelayMs": 1,
 			"retry.maxRetries": 1,
@@ -220,7 +220,7 @@ it.each(REVIVES)(
 );
 
 it("refuses a revive from the stored session onto a model with no effort at or below a lowered task.maxEffort", async () => {
-	const run = await spawnSubagent("Hinted", "hi");
+	const run = await spawnSubagent("Hinted", Effort.High);
 	try {
 		await run.park();
 		// Before the restart the operator lowers the ceiling below the model's lowest effort, low.
@@ -236,7 +236,7 @@ it("refuses a revive from the stored session onto a model with no effort at or b
 }, 30_000);
 
 it("lets a raised level through after a revive from the stored session of a record written before the ceiling was kept", async () => {
-	const run = await spawnSubagent("Hinted", "hi");
+	const run = await spawnSubagent("Hinted", Effort.High);
 	try {
 		await run.park();
 		expect(await asOlderRecord(run.sessionFile)).toBeGreaterThan(0);

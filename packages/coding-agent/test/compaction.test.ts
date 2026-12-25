@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { REQUIRED_CHECKPOINT_SUMMARY_HEADINGS } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	type CompactionPreparation,
 	type CompactionSettings,
@@ -184,6 +185,10 @@ function prepare(entries: SessionEntry[], overrides: Partial<CompactionSettings>
 	return preparation;
 }
 
+function checkpointSummary(body: string): string {
+	return REQUIRED_CHECKPOINT_SUMMARY_HEADINGS.map(heading => `${heading}\n${body}`).join("\n\n");
+}
+
 /** Stubs local summarization: each text answers one call in order, the last answers the rest. */
 function summarize(...texts: string[]) {
 	const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(assistant(texts.at(-1) ?? "summary"));
@@ -281,8 +286,8 @@ describe("shouldCompact", () => {
 		["explicit reserve equal to the old default is honored", smallExplicit, 16_385, 2, true],
 		["large configured reserve", largeReserve, 100_000, 10_000, false],
 		["large configured reserve", largeReserve, 100_000, 10_001, true],
-		["configured threshold percent", percent, 100_000, 89_000, false],
-		["configured threshold percent", percent, 100_000, 90_001, true],
+		["configured threshold percent capped at safety reserve", percent, 100_000, 85_000, false],
+		["configured threshold percent capped at safety reserve", percent, 100_000, 85_001, true],
 		["strategy off", { strategy: "off", thresholdPercent: 1, reserveTokens: 10000 }, 100_000, 99_000, false],
 		["disabled", { enabled: false, reserveTokens: 10000 }, 100_000, 95_000, false],
 	])("%s (window %p, %p tokens) -> %p", (_name, overrides, window, tokens, expected) => {
@@ -310,7 +315,7 @@ describe("compact", () => {
 			...convo("Continue"),
 			msg(assistant("Done", usage(2_000, 100))),
 		];
-		const spy = summarize("summary");
+		const spy = summarize(checkpointSummary("summary"));
 		const result = await compact(prepare(entries, { keepRecentTokens: 1, remoteEnabled: false }), sonnet, "key");
 		expect(promptText(spy)).toContain('"9007199254740993"');
 		expect(result.summary).toContain("summary");
@@ -318,7 +323,7 @@ describe("compact", () => {
 
 	it("forwards an explicit initiator override to local summarization requests", async () => {
 		const preparation = prepare(turns([2000, 5000, 9000]), { keepRecentTokens: 1000, remoteEnabled: false });
-		const spy = summarize("History summary", "Turn prefix summary", "Short summary");
+		const spy = summarize(checkpointSummary("History summary"), "Turn prefix summary", "Short summary");
 		await compact(preparation, sonnet, "key", undefined, undefined, { initiatorOverride: "agent" });
 		expect(spy).toHaveBeenCalledTimes(3);
 		for (const call of spy.mock.calls) expect(call[2]?.initiatorOverride).toBe("agent");
@@ -331,7 +336,7 @@ describe("compact", () => {
 			remoteEndpoint: "https://compaction.example.test/summarize",
 		});
 		const remote = remoteFetch({ summary: "remote summary" });
-		const spy = summarize("Local history summary", "Local turn summary", "Local short summary");
+		const spy = summarize(checkpointSummary("Local history summary"), "Local turn summary", "Local short summary");
 		const result = await compact(preparation, getBundledModel("openai", "gpt-4o")!, "key", undefined, undefined, {
 			fetch: remote.fetch,
 		});
@@ -467,7 +472,7 @@ describe("compact", () => {
 		],
 	])("local compaction drops %s from preserveData", async (_name, carried, expectedPrompt) => {
 		const entries = [...archive("Previous summary", { otherState: "keep-me", ...carried }), ...turns([4000, 9000])];
-		const spy = summarize("History summary", "Turn prefix summary", "Short summary");
+		const spy = summarize(checkpointSummary("History summary"), "Turn prefix summary", "Short summary");
 		const result = await compact(prepare(entries, { keepRecentTokens: 1000, remoteEnabled: true }), sonnet, "key");
 		expect(promptText(spy)).toContain(expectedPrompt);
 		expect(result.preserveData).toEqual({ otherState: "keep-me" });
@@ -495,7 +500,7 @@ describe("compact", () => {
 			{ role: "assistant", content: [{ type: "text", text: "Prefix answer" }] },
 		]);
 
-		const spy = summarize("Archived history summary", "Turn prefix summary", "Short summary");
+		const spy = summarize(checkpointSummary("Archived history summary"), "Turn prefix summary", "Short summary");
 		const result = await compact(preparation, sonnet, "key");
 		expect(promptText(spy)).toContain("Archived split snapcompact source");
 		expect(result.summary).toContain("Archived history summary");
@@ -520,7 +525,7 @@ describe("compact", () => {
 		];
 		const remoteOutput = [userItem("Compacted retained user"), newCompaction];
 		const remote = remoteFetch({ output: remoteOutput });
-		summarize("History summary");
+		summarize(checkpointSummary("History summary"));
 		const result = await compactWith(prepare(entries, { keepRecentTokens: 1000, remoteEnabled: true }), gpt51, {
 			fetch: remote.fetch,
 		});

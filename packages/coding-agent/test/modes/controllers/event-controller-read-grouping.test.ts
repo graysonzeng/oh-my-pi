@@ -67,6 +67,7 @@ function setup() {
 	return {
 		ctx,
 		controller,
+		entries,
 		/** One completion: message_start then a single full message_update (plus message_end when `end`). */
 		stream: (content: Block[], end = false, message = codex(content)) =>
 			feed(
@@ -301,5 +302,75 @@ describe("EventController read-group accretion", () => {
 		});
 		// The reply holds the image whatever the visibility; the display flag decides whether it draws.
 		expect(assistants()[0]!.toolResultMedia.peek().get(id)?.images).toEqual([image]);
+	});
+
+	it("settles a grouped read exactly once when its end arrives before the start", async () => {
+		// End-before-start: the read's completion arrives with no component yet
+		// (the streamed block that would create the group has not been delivered).
+		// The controller must hold the completion, then settle the group exactly
+		// once when the block arrives — no dropped result, no empty orphan card.
+		const { controller, readGroups } = setup();
+
+		await feed(controller, {
+			type: "tool_execution_end",
+			toolCallId: "read-early",
+			toolName: "read",
+			result: { content: [{ type: "text", text: "grouped result" }], isError: false },
+			isError: false,
+		});
+
+		// No component yet; the completion is held, not dropped.
+		expect(readGroups()).toHaveLength(0);
+
+		// The streamed block uses the same tool-call id.
+		await feed(
+			controller,
+			{
+				type: "message_start",
+				message: codex([toolCall("read", "read-early", { path: "a.ts:1-50" })]),
+			},
+			{
+				type: "message_update",
+				message: codex([toolCall("read", "read-early", { path: "a.ts:1-50" })]),
+			},
+		);
+		const groups = readGroups();
+		expect(groups).toHaveLength(1);
+		// The held result landed: the row resolved to its path and the pending
+		// spinner is gone (a settled success row, not an orphaned pending one).
+		const rendered = blockText(groups[0]!.block);
+		expect(rendered).toContain("a.ts:1-50");
+		expect(rendered).not.toContain("⏳");
+	});
+
+	it("routes an end-before-start full read to a full tool card, not the group", async () => {
+		// A full (non-collapsed) read like `rule://...` must land on its full card
+		// even when its end arrives before the component exists — the previous
+		// fallback routed it to the read group where the unknown id was silently
+		// dropped, leaving the full card unsettled forever.
+		const { controller, entries, readGroups } = setup();
+
+		await feed(
+			controller,
+			{
+				type: "tool_execution_start",
+				toolCallId: "rule-read",
+				toolName: "read",
+				args: { path: "rule://oh-my-pi-catalog" },
+			},
+			{
+				type: "tool_execution_end",
+				toolCallId: "rule-read",
+				toolName: "read",
+				result: { content: [{ type: "text", text: "rule body" }], isError: false },
+				isError: false,
+			},
+		);
+
+		const fullCards = entries().flatMap(entry => (entry?.kind === "tool" && !entry.tool.group ? [entry.tool] : []));
+		expect(fullCards).toHaveLength(1);
+		expect(blockText(fullCards[0]!.block)).toContain("rule body");
+		// No group was created for the full read.
+		expect(readGroups()).toHaveLength(0);
 	});
 });

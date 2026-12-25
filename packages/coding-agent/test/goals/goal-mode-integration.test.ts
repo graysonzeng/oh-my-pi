@@ -656,36 +656,25 @@ describe("InteractiveMode goal mode integration", () => {
 		expect(session.getGoalModeState()?.goal).toMatchObject({ tokenBudget: undefined, tokensUsed: 42 });
 	});
 
-	it("returns the completion report from the goal tool and exits goal mode before the next turn rebuild", async () => {
+	it("keeps goal mode active when the goal tool nominates complete without host confirmation", async () => {
 		await startGoal();
 		await enableLateTool();
 		await mode.handleGoalModeCommand("budget 50");
-		const appendCustomEntry = vi.spyOn(session.sessionManager, "appendCustomEntry");
-		const report = "Goal achieved. Report final budget usage to the user: tokens used: 0 of 50.";
 		const goalTool = (await createTools(toolSession, session.getActiveToolNames())).find(t => t.name === "goal");
 		if (!goalTool) throw new Error("Expected goal tool to be active");
 
 		const result = await goalTool.execute("call-1", { op: "complete" });
 
-		expect(result.details?.completionBudgetReport).toBe(report);
-		expect(JSON.stringify(result.content)).toContain(report);
-		// Fix #1: completion clears `enabled` so mid-turn createTools refreshes stop advertising `goal`.
-		expect(session.getGoalModeState()).toMatchObject({ mode: "exiting", enabled: false });
-		expect(await toolNames()).not.toContain("goal");
+		expect(result.details?.gate).toBe("continue");
+		expect(JSON.stringify(result.content)).toContain("Host gate: continue");
+		expect(session.getGoalModeState()).toMatchObject({ mode: "active", enabled: true, goal: { status: "active" } });
+		expect(await toolNames()).toContain("goal");
 
-		// getUserInput finishes the pending goal exit before arming onInputCallback.
-		const nextTurn = mode.getUserInput();
-		for (let i = 0; i < 100 && session.getGoalModeState() !== undefined; i++) await waitForMicrotasks();
-		expect(mode.goalModeEnabled).toBe(false);
-		expect(mode.goalModePaused).toBe(false);
+		vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+		await mode.handleGoalModeCommand("complete");
 		expect(session.getGoalModeState()).toBeUndefined();
-		await expectOnlyGoalToolRemoved();
-		expect(appendCustomEntry).toHaveBeenCalledWith(
-			"goal-completed",
-			expect.objectContaining({ objective: "Ship the release", tokenBudget: 50, tokensUsed: 0 }),
-		);
-		submitInput("next turn");
-		await nextTurn;
+		expect(mode.goalModeEnabled).toBe(false);
+		expect(await toolNames()).not.toContain("goal");
 	});
 
 	/**

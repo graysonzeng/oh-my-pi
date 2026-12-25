@@ -10,12 +10,19 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
 import { committedTodoPhases } from "../../tools/todo";
 import { parseMCPProgress } from "../../tools/mcp-progress";
+import type { PtcCatalogDescriptor, PtcCatalogSearchHit } from "../../tools/ptc-catalog";
 import { ToolError } from "../../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../../utils/tool-schema";
 import { type EvalPreludeCallInfo, findEnabledEvalPrelude, invokeEvalPrelude } from "../preludes";
 import { EVAL_AGENT_BRIDGE_NAME, type EvalAgentHandleResult, runEvalAgent } from "../agent-bridge";
 import { EVAL_BUDGET_BRIDGE_NAME, type EvalBudgetResult, runEvalBudget } from "../budget-bridge";
 import { withBridgeTimeoutPause } from "../bridge-timeout";
+import {
+	EVAL_CATALOG_DESCRIBE_BRIDGE_NAME,
+	EVAL_CATALOG_SEARCH_BRIDGE_NAME,
+	runEvalCatalogDescribe,
+	runEvalCatalogSearch,
+} from "../catalog-bridge";
 import { EVAL_COMPLETION_BRIDGE_NAME, type EvalCompletionHandleResult, runEvalCompletion } from "../completion-bridge";
 import {
 	EVAL_JUDGMENT_BATCH_BRIDGE_NAME,
@@ -44,6 +51,7 @@ import {
 	mcpNamespaceValue,
 	parseMCPNamespaceCall,
 } from "../../mcp/eval-namespaces";
+import type { NestedToolConcurrency, NestedToolToken } from "./nested-scheduler";
 import type { JsStatusEvent } from "./shared/types";
 import type { FileChange } from "../../tools/file-changes";
 
@@ -62,6 +70,8 @@ export interface ToolBridgeOptions {
 	onFileChange?: (change: FileChange) => void;
 	/** Share one directory policy across bridged writes and mid-cell journal reads. */
 	touchLog?: CellTouchLog;
+	/** Ancestor scheduler tokens captured when the child eval run started. */
+	ancestors?: ReadonlySet<NestedToolToken>;
 }
 
 type ToolValue =
@@ -75,6 +85,8 @@ type ToolValue =
 	| EvalHandleSnapshot
 	| EvalWorkpoolResult
 	| MCPNamespaceValue
+	| PtcCatalogSearchHit[]
+	| Record<string, PtcCatalogDescriptor | null>
 	| { items: EvalHandleSnapshot[] }
 	| { cancelled: boolean }
 	| {
@@ -353,6 +365,12 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 	if (name === EVAL_MCP_BRIDGE_NAME) {
 		return await runEvalMcpCall(args, options);
 	}
+	if (name === EVAL_CATALOG_SEARCH_BRIDGE_NAME) {
+		return runEvalCatalogSearch(args, options.session);
+	}
+	if (name === EVAL_CATALOG_DESCRIBE_BRIDGE_NAME) {
+		return runEvalCatalogDescribe(args, options.session);
+	}
 	const call = await runSessionTool(getTool(options.session, name), args, options);
 	return bridgeValueFromToolResult(call.name, call.args, call.result, options.emitStatus);
 }
@@ -423,39 +441,80 @@ async function runSessionTool(
 					if (progress) options.emitStatus?.({ op: "mcp_progress", id: toolCallId, tool: name, ...progress });
 				}
 			: undefined;
-	try {
-		// An omp session tool bounds its own work (bash/task/wait carry timeouts), so it pauses the cell's
-		// runtime-work watchdog instead of letting a slow call kill the VM; an external MCP server may never
-		// answer, so its calls stay charged to the cell. The turn's signal reaches both. Without a status
-		// sink the pause wrapper is a no-op.
-		const result = await withBridgeTimeoutPause(isMcpTool ? undefined : options.emitStatus, async () => {
-			try {
-				// The script parses the result, so it gets the whole result, not the model's display of it.
-				const context = options.session.getToolContext?.();
-				return await tool.execute(
-					toolCallId,
-					validatedArgs,
-					options.signal,
-					onUpdate,
-					context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
-				);
-			} finally {
-				settled = true;
+	const execute = async (): Promise<{ name: string; args: unknown; result: AgentToolResult }> => {
+		await options.session.emitNestedToolExecution?.({
+			type: "tool_execution_start",
+			toolCallId,
+			toolName: name,
+			args: validatedArgs,
+		});
+		try {
+			// An omp session tool bounds its own work (bash/task/wait carry timeouts), so it pauses the cell's
+			// runtime-work watchdog instead of letting a slow call kill the VM; an external MCP server may never
+			// answer, so its calls stay charged to the cell. The turn's signal reaches both. Without a status
+			// sink the pause wrapper is a no-op.
+			const result = await withBridgeTimeoutPause(isMcpTool ? undefined : options.emitStatus, async () => {
+				try {
+					// The script parses the result, so it gets the whole result, not the model's display of it.
+					const context = options.session.getToolContext?.();
+					return await tool.execute(
+						toolCallId,
+						validatedArgs,
+						options.signal,
+						onUpdate,
+						context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
+					);
+				} finally {
+					settled = true;
+				}
+			});
+			if (name === "todo") {
+				// A bridged call emits no `todo` toolResult entry, the only thing branch
+				// rehydration reads; without this the in-memory update is lost on the
+				// next resume/rewind/fork and stale todos trigger a false reminder.
+				const phases = committedTodoPhases(result);
+				if (phases) options.session.commitTodoPhases?.(phases);
 			}
-		});
-		if (name === "todo") {
-			// A bridged call emits no `todo` toolResult entry, the only thing branch
-			// rehydration reads; without this the in-memory update is lost on the
-			// next resume/rewind/fork and stale todos trigger a false reminder.
-			const phases = committedTodoPhases(result);
-			if (phases) options.session.commitTodoPhases?.(phases);
+			await options.session.emitNestedToolExecution?.({
+				type: "tool_execution_end",
+				toolCallId,
+				toolName: name,
+				result,
+				isError: toolResultHasError(result),
+			});
+			return { name, args: validatedArgs, result };
+		} catch (error) {
+			options.emitStatus?.({
+				op: name,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			await options.session.emitNestedToolExecution?.({
+				type: "tool_execution_end",
+				toolCallId,
+				toolName: name,
+				result: { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }] },
+				isError: true,
+			});
+			throw error;
 		}
-		return { name, args: validatedArgs, result };
-	} catch (error) {
-		options.emitStatus?.({
-			op: name,
-			error: error instanceof Error ? error.message : String(error),
-		});
-		throw error;
+	};
+	const scheduler = options.session.getNestedToolScheduler?.();
+	return scheduler
+		? scheduler.run(resolveNestedConcurrency(tool, validatedArgs), execute, {
+				signal: options.signal,
+				ancestors: options.ancestors,
+			})
+		: execute();
+}
+
+function resolveNestedConcurrency(tool: AgentTool, args: unknown): NestedToolConcurrency {
+	const mode = (tool as { concurrency?: unknown }).concurrency;
+	if (typeof mode === "function") {
+		try {
+			return mode(args as never) === "exclusive" ? "exclusive" : "shared";
+		} catch {
+			return "exclusive";
+		}
 	}
+	return mode === "exclusive" ? "exclusive" : "shared";
 }

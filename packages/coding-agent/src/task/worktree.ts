@@ -909,7 +909,7 @@ async function patchTree(
 	try {
 		const withWip = await writeSyntheticTree(repoDir, parentSha, wipPatches);
 		const deltaFiles = new Set(patchTouchedFiles(patchText));
-		const wipOnly = new Set(wipPatches.flatMap(patchTouchedFiles).filter(f => !deltaFiles.has(f)));
+		const wipOnly = new Set(wipPatches.flatMap(patchTouchedFiles).filter(file => !deltaFiles.has(file)));
 		// WIP-only files are untouched by the delta, so their post-delta state
 		// is the WIP state; diffing it back to the parent rewinds them.
 		const rewind =

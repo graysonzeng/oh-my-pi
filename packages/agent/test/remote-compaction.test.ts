@@ -9,6 +9,7 @@ import {
 	defaultConvertToLlm,
 	NativeCompactionError,
 	prepareCompaction,
+	REQUIRED_CHECKPOINT_SUMMARY_HEADINGS,
 	type SessionEntry,
 	type SummaryOptions,
 } from "@oh-my-pi/pi-agent-core/compaction";
@@ -52,6 +53,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import { checkpointSummary } from "./helpers";
 
 const { isRecord } = piUtils;
 const TEST_INSTALLATION_ID = "00000000-0000-4000-8000-000000000001";
@@ -1917,7 +1919,9 @@ describe("Responses Lite remote compaction", () => {
 	});
 
 	test("compact fan-out keeps local Codex summaries on one classified turn", async () => {
-		const { fetch, requests } = recordFetch(() => sseResponse(assistantTextEvents("local summary", "summary")));
+		const { fetch, requests } = recordFetch(() =>
+			sseResponse(assistantTextEvents(checkpointSummary({ "## Goal": "local summary" }), "summary")),
+		);
 
 		const result = await runCompact(makePreparation({}, LOCAL_ONLY), makeCodexLiteModel(), {
 			fetch,
@@ -1940,7 +1944,7 @@ describe("Responses Lite remote compaction", () => {
 	test("local Codex compaction isolates and closes transient websocket sessions", async () => {
 		let responseCount = 0;
 		const respond: CodexSocketResponder = emit => {
-			const text = ++responseCount === 1 ? "main response" : "local summary";
+			const text = ++responseCount === 1 ? "main response" : checkpointSummary({ "## Goal": "local summary" });
 			for (const event of assistantTextEvents(text, String(responseCount))) emit(event);
 		};
 		await withCodexSocketServer(respond, async ({ baseUrl, closes, closedIndexes }, providerSessionState) => {
@@ -2574,7 +2578,7 @@ describe("compact() remote compaction", () => {
 	});
 
 	test("re-expands native history for local preparation when new native compaction is disabled", async () => {
-		const localComplete = mockLocalSummary("re-expanded local summary");
+		const localComplete = mockLocalSummary(checkpointSummary({ "## Goal": "re-expanded local summary" }));
 		const model = v2Model();
 		// Produce a real V2 preserve payload (opaque placeholder summary, provider "openai").
 		const v2Result = await compact(
@@ -2726,7 +2730,16 @@ describe("compact() remote compaction", () => {
 		});
 		const { fetch, requests } = recordFetch((_url, attempt) =>
 			Response.json({
-				choices: [{ message: { content: attempt === 1 ? "remote history summary" : "remote short summary" } }],
+				choices: [
+					{
+						message: {
+							content:
+								attempt === 1
+									? checkpointSummary({ "## Goal": "remote history summary" })
+									: "remote short summary",
+						},
+					},
+				],
 			}),
 		);
 
@@ -2751,7 +2764,10 @@ describe("compact() remote compaction", () => {
 		const { fetch, requests } = recordFetch(url => {
 			if (url !== remoteEndpoint) return new Response("native compaction unavailable", { status: 400 });
 			summaries++;
-			const content = summaries === 1 ? "configured remote history summary" : "configured remote short summary";
+			const content =
+				summaries === 1
+					? checkpointSummary({ "## Goal": "configured remote history summary" })
+					: "configured remote short summary";
 			return Response.json({ choices: [{ message: { content } }] });
 		});
 		const loadExtraContext = vi.fn(async () => ["fresh pre-compaction memory"]);

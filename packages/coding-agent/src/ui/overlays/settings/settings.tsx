@@ -365,11 +365,9 @@ export function SettingsWindow(props: {
 
 	const submenuValue = (path: string, value: unknown): string => {
 		const raw = String(value ?? "");
-		if (
-			(path === "compaction.thresholdPercent" || path === "compaction.thresholdTokens") &&
-			(raw === "-1" || raw === "")
-		)
-			return "default";
+		// Production soft-cap default is 60% of window with no fixed token cap.
+		if (path === "compaction.thresholdPercent" && (raw === "60" || raw === "")) return "default";
+		if (path === "compaction.thresholdTokens" && (raw === "-1" || raw === "")) return "default";
 		return context.runtimeOptions?.has(path) ? sanitizeDisplaySingleLine(raw) : raw;
 	};
 
@@ -598,7 +596,9 @@ export function SettingsWindow(props: {
 	const setValue = (path: string, value: string): void => {
 		const current = settings.get(path);
 		const def = getSettingDef(entries, path);
-		if ((path === "compaction.thresholdPercent" || path === "compaction.thresholdTokens") && value === "default") {
+		if (path === "compaction.thresholdPercent" && value === "default") {
+			settings.set(path, 60);
+		} else if (path === "compaction.thresholdTokens" && value === "default") {
 			settings.set(path, -1);
 		} else if (def?.schemaType === "array") {
 			let parsed: unknown;

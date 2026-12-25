@@ -96,6 +96,7 @@ describe("AgentSession advisor provider-options parity", () => {
 			sessionManager,
 			settings: Settings.isolated({
 				"compaction.enabled": false,
+				"advisor.allowSameModel": true,
 				"providers.openrouterVariant": "floor",
 				"model.loopGuard.enabled": true,
 			}),

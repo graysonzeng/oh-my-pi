@@ -626,6 +626,7 @@ function detectOpenAICompat(
 		rejectRootObjectUnion: false,
 		retryWithoutStrictOnGrammarError: false,
 		supportsPromptCacheKey: false,
+		codexResponsesEndpoint: undefined,
 	};
 }
 
@@ -766,6 +767,7 @@ function resolveOpenAIResponsesPolicy(
 		supportsSteering: false,
 		uncachedInstructions: false,
 		supportsAdditionalTools: false,
+		codexResponsesEndpoint: undefined,
 		requiresReasoningOffJuiceInstruction: false,
 		stripImageInput: false,
 		reasoningEffortMap: {},
@@ -889,6 +891,7 @@ function pickResponsesOnly(compat: ResolvedOpenAIResponsesCompat): ResponsesOnly
 		supportsSteering: compat.supportsSteering,
 		uncachedInstructions: compat.uncachedInstructions,
 		supportsAdditionalTools: compat.supportsAdditionalTools,
+		codexResponsesEndpoint: compat.codexResponsesEndpoint,
 		officialEndpoint: compat.officialEndpoint,
 		harmonyLeakMitigation: compat.harmonyLeakMitigation,
 		cacheControlFormat: compat.cacheControlFormat,

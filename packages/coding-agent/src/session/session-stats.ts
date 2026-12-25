@@ -438,9 +438,18 @@ export class SessionStatsTracker {
 	}
 
 	/**
-	 * Monotonic compaction epoch, bumped whenever history is compacted. Stamped
-	 * onto each assistant snapshot at record time so {@link getContextBreakdown}
-	 * can reject a post-cutoff anchor whose usage predates the last compaction.
+	 * Process-local monotonic compaction epoch for this {@link SessionStatsTracker}
+	 * lifetime. Starts at 0 on every new tracker (including session continue /
+	 * reload) and is bumped only by {@link rebaseAfterCompaction} after a
+	 * successful in-process history rewrite. Stamped onto each assistant
+	 * snapshot at record time so {@link getContextBreakdown} can reject a
+	 * post-cutoff anchor whose usage predates the last in-process compaction.
+	 *
+	 * Not a durable "times compacted" counter: JSONL `type=compaction` entries
+	 * are the authoritative success record across process boundaries. An
+	 * assistant stamped `compactionEpoch: 0` after a prior handoff (new process /
+	 * continue) does not mean compaction failed or was skipped. Same-process
+	 * stamps after a successful {@link rebaseAfterCompaction} are always ≥ 1.
 	 */
 	get compactionEpoch(): number {
 		return this.#compactionEpoch;
@@ -481,6 +490,32 @@ export class SessionStatsTracker {
 			...snapshot,
 			historyRewriteTokensRemoved: (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved),
 		};
+	}
+
+	/** Credit a history rewrite against the latest provider usage anchor after compaction. */
+	recordAnchoredHistoryRewrite(tokensRemoved: number): void {
+		if (!Number.isFinite(tokensRemoved) || tokensRemoved <= 0) return;
+
+		const branchEntries = this.#host.sessionManager.getBranchView();
+		const latestCompaction = getLatestCompactionEntry(branchEntries);
+		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
+		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {
+			const entry = branchEntries[index];
+			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
+			const assistant = entry.message;
+
+			if (!assistant.contextSnapshot) {
+				assistant.contextSnapshot = {
+					promptTokens: calculatePromptTokens(assistant.usage),
+					...this.#currentNonMessageSnapshot(),
+					compactionEpoch: this.#compactionEpoch,
+				};
+			}
+			const snapshot = assistant.contextSnapshot;
+			snapshot.historyRewriteTokensRemoved = (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved);
+			this.#contextUsageRevision++;
+			return;
+		}
 	}
 
 	/** Sets or clears the in-flight context snapshot. */

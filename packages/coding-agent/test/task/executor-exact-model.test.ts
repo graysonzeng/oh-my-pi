@@ -201,7 +201,7 @@ describe("per-call exact selection after background discovery", () => {
 				model,
 				perCallModel: `mock/${model.id}${suffix}`,
 				spawnHookModel: hookSuffix ? `mock/${model.id}${hookSuffix}` : undefined,
-				effort: "hi",
+				effort: Effort.High,
 			});
 			expect(result.exitCode).toBe(0);
 			expect(model.calls.map(call => call.options?.reasoning)).toEqual([reasoning]);

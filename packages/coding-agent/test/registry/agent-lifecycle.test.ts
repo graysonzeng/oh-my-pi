@@ -15,6 +15,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgTaskAgentIdleTtlMs } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 interface SessionStub {
@@ -148,6 +150,26 @@ describe("AgentLifecycleManager", () => {
 		} finally {
 			unsubscribe();
 		}
+	});
+
+	it("parks keep-alive agents after task.agentIdleTtlMs (default 420s post-yield session_exit gap)", async () => {
+		const idleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(Settings.isolated())) || 0);
+		expect(idleTtlMs).toBe(420_000);
+
+		vi.useFakeTimers();
+		const stub = makeSessionStub();
+		registerIdleSub("ttl-Sub", stub.session, "/tmp/ttl-Sub.jsonl");
+		lifecycle.adopt("ttl-Sub", { idleTtlMs });
+
+		vi.advanceTimersByTime(idleTtlMs - 1);
+		await flushAsync();
+		expect(registry.get("ttl-Sub")?.status).toBe("idle");
+		expect(stub.disposeCalls()).toBe(0);
+
+		vi.advanceTimersByTime(1);
+		await flushAsync();
+		expect(registry.get("ttl-Sub")?.status).toBe("parked");
+		expect(stub.disposeCalls()).toBe(1);
 	});
 
 	it("parks an idle adopted agent after its TTL; running disarms the timer and idle re-arms it", async () => {

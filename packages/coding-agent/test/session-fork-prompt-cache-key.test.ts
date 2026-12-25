@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -37,8 +38,9 @@ async function forkFixture(tempDir: TempDir) {
 	const forkSessionDir = tempDir.join("forked-sessions");
 	await fs.mkdir(forkSessionDir, { recursive: true });
 	const manager = await SessionManager.forkFrom(sourceFile, cwd, forkSessionDir);
+	// forkFrom persists the source session id.
 	expect(manager.getHeader()?.parentSession).toBe(PARENT_ID);
-	return { cwd, manager };
+	return { cwd, manager, sourceFile };
 }
 
 async function withSession(
@@ -58,7 +60,10 @@ async function withSession(
 			agentDir: tempDir.path(),
 			authStorage,
 			model: isFork ? options.model : (options.model ?? OPENAI_TEST_MODEL),
-			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+			settings: Settings.isolated({
+				"marketplace.autoUpdate": "off",
+				"modelOptimization.enabled": false,
+			}),
 			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
@@ -105,6 +110,37 @@ describe("provider prompt-cache key session affinity", () => {
 			expect(session.agent.sessionId).toBe(manager.getSessionId());
 			expect(session.agent.promptCacheKey).toBe(PARENT_ID);
 		});
+	});
+
+	it("clears the inherited parent prompt-cache key when fork startup activates model optimization", async () => {
+		using tempDir = TempDir.createSync("omp-prompt-cache-opt-");
+		const { cwd, manager } = await forkFixture(tempDir);
+		const authStorage = await AuthStorage.create(tempDir.join("sdk-auth.db"));
+		authStorage.keys.setRuntime("openai", "test-key");
+		let session: AgentSession | undefined;
+		try {
+			({ session } = await createAgentSession({
+				cwd,
+				agentDir: tempDir.path(),
+				authStorage,
+				sessionManager: manager,
+				model: OPENAI_TEST_MODEL,
+				settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+				enableMCP: false,
+				enableLsp: false,
+			}));
+			expect(session.agent.sessionId).toBe(manager.getSessionId());
+			expect(session.agent.promptCacheKey).not.toBe(PARENT_ID);
+		} finally {
+			await session?.dispose();
+			authStorage.close();
+		}
 	});
 
 	it.each<[string, CreateAgentSessionOptions]>([

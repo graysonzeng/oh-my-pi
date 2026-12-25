@@ -51,6 +51,7 @@ import { readImageHeaderDimensions } from "../../utils/image-resize";
 import { readMediaPath } from "../../session/transcript/tool-execution";
 import { type ShellInspectorSource, shellVizEventAction } from "../apps/shell-visualizer/model";
 import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
+import { classifyToolPresentation } from "../../presentation/tool-status";
 import { recentActivityLine } from "../overlays/pickers/agent-hub-model";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
 import type { ToolTerm } from "../styles/tools/look";
@@ -716,7 +717,9 @@ export class ToolCall {
 		const started = this.#startedAt() !== undefined;
 		if (result && !this.#partial()) {
 			if (isInterruptSkip(result)) return "cancelled";
-			return result.isError ? "error" : "done";
+			const presentation = classifyToolPresentation(result);
+			if (presentation === "skipped" || presentation === "aborted") return "cancelled";
+			return presentation === "failed" ? "error" : "done";
 		}
 		if (this.#sealed()) return "cancelled";
 		return started ? "running" : "pending";
@@ -887,6 +890,7 @@ export interface ToolNodeInput {
 	readonly elapsedMs?: number;
 	readonly sealedWithoutResult?: boolean;
 	readonly interruptSkip?: boolean;
+	readonly resultTone?: TspTone;
 	readonly hidden?: boolean;
 	readonly presentation?: ToolPresentation;
 	/** The compact row's summary. */
@@ -982,7 +986,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 				(view?.folded === true ? true : !(input.expanded || (live && input.streamsBody === true && !compact))))
 		: undefined;
 	const settled = status !== "pending" && status !== "running";
-	const tone: TspTone | undefined = input.interruptSkip ? "info" : view?.tone;
+	const tone: TspTone | undefined = input.interruptSkip ? "info" : (input.resultTone ?? view?.tone);
 	const inline = compact || view?.inline === true;
 	const concise = presentation === "concise" ? input.activityLine : undefined;
 	return {
@@ -1111,6 +1115,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 	const nodeProps = computed(() => {
 		const state = call.state();
 		const result = facts.result();
+		const presentation = result && !facts.partial() ? classifyToolPresentation(result) : undefined;
 		return toolNodeProps({
 			id: call.id,
 			name: call.name,
@@ -1123,6 +1128,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			elapsedMs: state.elapsedMs,
 			sealedWithoutResult: facts.sealed() && (result === undefined || facts.partial()),
 			interruptSkip: result !== undefined && !facts.partial() && isInterruptSkip(result),
+			resultTone: presentation === "skipped" ? "info" : presentation === "aborted" ? "error" : undefined,
 			// A `wait` skipped for steering input waited for nothing: it leaves no card.
 			hidden:
 				!facts.activityVisible() ||

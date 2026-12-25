@@ -31,6 +31,7 @@ import {
 	saveSessionModelPreset,
 } from "../config/model-presets";
 import { describeLoopCondition } from "../modes/loop-condition";
+import { runDeliveryPipeline } from "../modes/delivery";
 import { describeLoopLimitRuntime } from "../modes/loop-limit";
 import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
@@ -441,6 +442,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			show: "Show current goal details",
 			pause: "Pause the current goal",
 			resume: "Resume a paused goal",
+			complete: "Confirm host-gated completion",
 			drop: "Drop the current goal",
 			budget: ["Adjust the token budget", "<N|off>"],
 		}),
@@ -455,6 +457,14 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGoalModeCommand(prompt, input)),
+	},
+	{
+		name: "delivery",
+		icon: "goal",
+		description: "Start the DevFlow autopilot pipeline (grill → plan → review → implement → code review → fix)",
+		inlineHint: "[optional patch]",
+		allowArgs: true,
+		handle: async (command, runtime) => runDeliveryPipeline(runtime, command.args),
 	},
 	{
 		name: "guided-goal",

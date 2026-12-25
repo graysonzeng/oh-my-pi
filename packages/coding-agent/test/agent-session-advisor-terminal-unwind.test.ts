@@ -58,7 +58,8 @@ function advisorSession(options: AdvisorSessionOptions) {
 			await options.onTerminalTurnEnd();
 		});
 	const settings = Settings.isolated({ "advisor.syncBacklog": "off", ...options.settings });
-	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	// Workflow pauses an advisor on the primary model (same_model); use a distinct advisor model.
+	settings.setModelRole("advisor", "anthropic/claude-opus-4-5");
 	const session = new AgentSession({
 		agent,
 		sessionManager: SessionManager.inMemory(),

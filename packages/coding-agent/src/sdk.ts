@@ -182,6 +182,9 @@ import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal }
 import type { HindsightSessionStateApi } from "./hindsight/state";
 import { LocalProtocolHandler, type LocalProtocolOptions } from "./internal-urls";
 import { onJudgeRejection } from "./judgment";
+import type { LatencyArmId, LatencyArmSnapshotV1 } from "./latency/arms";
+import { executionIdTable, prepareLatencySnapshot } from "./latency/prepare-snapshot";
+import { LatencyRolloutCohortStore, mintProcessScopedRolloutContext } from "./latency/rollout-cohort";
 import { holdSharedLsp } from "./lsp/client";
 import { trackPerfSession } from "./perf/sampler";
 import { holdSharedMcp } from "./mcp/host/access";
@@ -396,6 +399,12 @@ import {
 } from "./tools/tool-commands";
 import { ToolConversationState } from "./tools/tool-state";
 import { WriteTool } from "./tools/write";
+import {
+	applyWorkflowToolSessionFields,
+	type WorkflowCommandPolicy,
+	type WorkflowToolOptimization,
+	type WorkflowWritePolicy,
+} from "./tools/workflow-session-fields";
 import {
 	createModelJobCaptionWriter,
 	createModelJobWidgetAuthor,
@@ -1055,6 +1064,13 @@ export interface CreateAgentSessionOptions {
 	/** Limit the session to explicitly supplied tool names, without discovered extras. */
 	restrictToolNames?: boolean;
 	/**
+	 * Isolated child session (Shadow Mind). Skips inline factories, extension
+	 * discovery, MCP, LSP, skills/commands discovery, and preload forwarding.
+	 * Keeps caller `customTools` and `toolNames`. Does not change
+	 * {@link restrictToolNames} semantics for other callers.
+	 */
+	isolatedChild?: boolean;
+	/**
 	 * Permit only caller-supplied SDK custom tools inside a restricted session.
 	 * They must still be named in {@link toolNames}; discovered extensions, MCP,
 	 * and ambient custom tools remain disabled. Default: false.
@@ -1258,6 +1274,21 @@ export interface CreateAgentSessionOptions {
 	telemetry?: AgentTelemetryConfig;
 
 	/**
+	 * Workflow-scoped tool session fields (from prepareWorkflowInvocation via
+	 * structured-subagent ExecutorOptions). Applied to the ToolSession before
+	 * createTools so wrapAgentToolWithWorkflowAliases sees argumentAliases and
+	 * bash/read/grep honor processResult / path policies.
+	 */
+	workflowToolOptimization?: WorkflowToolOptimization;
+	workflowWritePolicy?: WorkflowWritePolicy;
+	workflowCommandPolicy?: WorkflowCommandPolicy;
+
+	/** Provider response observer composed with extension after-provider hooks. */
+	onResponse?: SimpleStreamOptions["onResponse"];
+	/** Host provider-request guard, composed after extension payload transforms. */
+	onPayload?: SimpleStreamOptions["onPayload"];
+
+	/**
 	 * Fired once, when the agent loop hands its first request to the provider
 	 * transport (i.e. the `streamFn` wrapper is first invoked). Used to measure
 	 * subagent launch latency — the boundary between "session built" and "model
@@ -1266,6 +1297,11 @@ export interface CreateAgentSessionOptions {
 	 * requests, follows it), which is the right granularity for launch timing.
 	 */
 	onFirstChatDispatch?: () => void;
+
+	/** Runner capability for DSH A4. TUI interactive main is false; extra/headless/task true. */
+	allowHeadlessGoalContinuation?: boolean;
+	/** Shared process-scoped rollout store. New stores without this context must not mint a bootNonce. */
+	latencyRolloutStore?: LatencyRolloutCohortStore;
 
 	/** Whether to auto-approve all tool calls (--auto-approve CLI flag). Default: false */
 	autoApprove?: boolean;
@@ -1825,6 +1861,7 @@ const CAPTURE_DROPPED_KEYS = [
 	"approvalTargets",
 	"bindApprovalTargets",
 	"approvalRestrictionPaths",
+	"concurrency",
 	"renderCall",
 	"renderResult",
 ] as const satisfies readonly (keyof AgentTool)[];
@@ -2159,6 +2196,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const agentDir = options.agentDir ?? getAgentDir();
 	const eventBus = options.eventBus ?? new EventBus();
 	const subagentEventBus = options.subagentEventBus ?? new EventBus();
+	const isolatedChild = options.isolatedChild === true;
 
 	registerSshCleanup();
 	registerEvalCleanup();
@@ -2329,7 +2367,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		excludeAgentsMd ? withoutAgentsMd(files) : files;
 	const pinnedContextFiles = options.contextFiles
 		? contextFileFilter(options.contextFiles)
-		: options.noContextFiles
+		: options.noContextFiles || isolatedChild
 			? []
 			: undefined;
 	const contextFilesPromise = pinnedContextFiles
@@ -2396,11 +2434,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	advisorConfigsPromise.catch(() => {});
 	const promptTemplatesPromise = options.promptTemplates
 		? Promise.resolve(options.promptTemplates)
-		: logger.time("discoverPromptTemplates", discoverPromptTemplates, cwd, agentDir);
+		: isolatedChild
+			? Promise.resolve([])
+			: logger.time("discoverPromptTemplates", discoverPromptTemplates, cwd, agentDir);
 	promptTemplatesPromise.catch(() => {});
 	const slashCommandsPromise = options.slashCommands
 		? Promise.resolve(options.slashCommands)
-		: logger.time("discoverSlashCommands", discoverSlashCommands, cwd);
+		: isolatedChild
+			? Promise.resolve([])
+			: logger.time("discoverSlashCommands", discoverSlashCommands, cwd);
 	slashCommandsPromise.catch(() => {});
 	const customCommandsPromise =
 		options.disableExtensionDiscovery || options.restrictToolNames === true
@@ -2410,7 +2452,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const skillsSettings = cfgSkills.get(settings);
 	const disabledExtensionIds = cfgDisabledExtensions.get(settings);
 	const discoveredSkillsPromise =
-		options.skills === undefined
+		options.skills === undefined && !isolatedChild
 			? logger.time("discoverSkills", discoverSkills, cwd, agentDir, {
 					...skillsSettings,
 					disabledExtensions: disabledExtensionIds,
@@ -2809,6 +2851,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	if (options.skills !== undefined) {
 		skills = options.skills;
 		skillWarnings = [];
+	} else if (isolatedChild) {
+		skills = [];
+		skillWarnings = [];
 	} else {
 		const discovered = await (discoveredSkillsPromise ?? Promise.resolve({ skills: [], warnings: [] }));
 		skills = discovered.skills;
@@ -2865,12 +2910,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
 	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
 	const admitsExtensionTools = !restrictToolNames || allowRestrictedExtensionTools;
+	const toolsRestricted = restrictToolNames || isolatedChild;
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
 	const currentCostGate = (): CostGateApi | undefined => session?.costGate ?? options.costGate;
-	const enableLsp = options.enableLsp ?? !restrictToolNames;
-	const lspReadOnly = options.lspReadOnly ?? restrictToolNames;
+	const enableLsp = !isolatedChild && (options.enableLsp ?? !restrictToolNames);
+	const lspReadOnly = options.lspReadOnly ?? toolsRestricted;
 	// Every root owns its jobs and delivery sinks, even when another root is live.
 	// Children use the exact manager passed by their parent; the singleton remains
 	// only a legacy pointer to whichever root first installed it, never a routing fallback.
@@ -2945,6 +2991,29 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		return dir ? ChangeJournal.at(dir) : null;
 	};
 	const resolvedAgentDisplayName = options.agentDisplayName ?? agentKind;
+	const processRolloutContext = mintProcessScopedRolloutContext();
+	const latencyRolloutStore =
+		options.latencyRolloutStore ?? new LatencyRolloutCohortStore(undefined, processRolloutContext);
+	const allowHeadlessGoalContinuation =
+		options.allowHeadlessGoalContinuation ??
+		((options.hasUI !== true && !options.deferUsageReserveConfirmation) ||
+			(options.taskDepth ?? 0) > 0 ||
+			Boolean(options.parentTaskPrefix));
+	const preparedLatency = prepareLatencySnapshot({
+		sessionManager,
+		settings,
+		store: latencyRolloutStore,
+		eligibility: {
+			sessionId: sessionManager.getSessionId(),
+			agentKind,
+			taskSubagentOptIn: options.taskDepth !== undefined && options.taskDepth > 0,
+			allowHeadlessGoalContinuation,
+			acpDeferAgentInitiatedTurns: options.deferUsageReserveConfirmation === true,
+			now: new Date().toISOString(),
+		},
+		resume: hasExistingSession,
+	});
+	const frozenLatencySnapshot: LatencyArmSnapshotV1 = preparedLatency.snapshot;
 	let registeredAgentRef: AgentRef | undefined;
 	/**
 	 * Forget the agent ref on teardown — unless it is a retained terminal ref.
@@ -3074,7 +3143,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			taskDepth: options.taskDepth ?? 0,
 			tanFork: options.tanFork === true,
+			agentKind,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
+			getLineageContext: () => sessionManager.getLineageContext(),
 			sessionManager,
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
 			getEvalSessionId: () => session?.getEvalSessionId() ?? defaultEvalSessionId(toolSession),
@@ -3099,6 +3170,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolByName: name => session?.getToolByName(name),
 			getToolForEvalBridge: name => session?.getToolForEvalBridge(name),
 			getAdvertisedEvalToolNames: () => session?.getAdvertisedEvalToolNames() ?? [],
+			getEvalBridgeToolNames: () => session?.getEvalBridgeToolNames() ?? [],
+			getCodeModeDirectToolNames: () => session?.getCodeModeDirectToolNames(),
+			readOmittedContent: {
+				authorized: () => session?.isRecoveryToolAuthorized() ?? false,
+				entries: () => session?.currentRecoveryEntries(),
+				fits: content => session?.fitsRecoveryResult(content) ?? false,
+			},
+			getNestedToolScheduler: () => session?.getNestedToolScheduler(),
+			emitNestedToolExecution: event => session?.emitNestedToolExecution(event),
 			agentRegistry,
 			// The global lifecycle releases through AgentRegistry.global(); wiring it
 			// onto a caller-supplied registry would report a cancel while releasing an
@@ -3115,6 +3195,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getActiveModelString,
 			getActiveModel: () => agent?.state.model ?? model,
 			getThinkingLevel: () => session?.thinkingLevel,
+			getConsultModelOverride: () => session?.getConsultModelOverride(),
+			snapshotConsultContext: () => ({
+				systemPrompt: [...(agent?.state.systemPrompt ?? [])],
+				messages: [...(agent?.state.messages ?? [])],
+			}),
+			getSecretObfuscator: () => session?.obfuscator,
+			consultUsage: { turn: 0, session: 0 },
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			resolveVideoAttachment: videoId => session?.resolveVideoAttachment(videoId),
@@ -3208,6 +3295,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			getArtifactManager: () => sessionManager.getArtifactManager(),
 			settings,
+			isLatencyArmEnabled: (arm: LatencyArmId) =>
+				(hasSession ? session.getLatencyArmSnapshot() : frozenLatencySnapshot).arms[arm] === true,
+			getLatencyArmSnapshot: () => (hasSession ? session.getLatencyArmSnapshot() : frozenLatencySnapshot),
+			markLatencyArmFired: (arm: LatencyArmId) => {
+				session?.markLatencyArmFired(arm);
+			},
+			recordDshGetBranchError: () => {
+				session?.recordDshGetBranchError();
+			},
+			invalidateLatencyArmSnapshot: () => {
+				session?.invalidateLatencyArmSnapshot();
+			},
 			authStorage,
 			modelRegistry,
 			getTelemetry: () => agent?.telemetry,
@@ -3316,6 +3415,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			sessionStorage: sessionManager.getStorage(),
 			// A subagent's artifacts dir is its root's; its own children are written beside its session file.
 			getSessionFile: () => sessionManager.getSessionFile(),
+		});
+
+		// Workflow prepare installs optimization + path/command policies on the parent
+		// session; subagent ExecutorOptions forwards them here so createTools /
+		// wrapAgentToolWithWorkflowAliases see argumentAliases and processResult.
+		applyWorkflowToolSessionFields(toolSession, {
+			workflowToolOptimization: options.workflowToolOptimization,
+			workflowWritePolicy: options.workflowWritePolicy,
+			workflowCommandPolicy: options.workflowCommandPolicy,
 		});
 
 		const nativeJudgeAbsence = await startupCatalog;
@@ -3542,7 +3650,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// the flag and pre-resolved the result already reflects that choice.
 		let extensionPaths: string[];
 		let extensionsResult: LoadExtensionsResult;
-		if (!restrictToolNames && options.preloadedExtensions) {
+		if (isolatedChild) {
+			// Allocate a session runtime without evaluating caller-provided extension
+			// instances, paths, or factories. isolatedChild also ignores preloaded
+			// extension/custom-tool paths so parent forwarding cannot leak tools.
+			extensionPaths = [];
+			extensionsResult = await loadExtensions([], cwd, eventBus);
+		} else if (!restrictToolNames && options.preloadedExtensions) {
 			extensionsResult = {
 				...options.preloadedExtensions,
 				extensions: [...options.preloadedExtensions.extensions],
@@ -3607,7 +3721,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// id, report it instead (see `thread/services/integrations`). `topLevelExtensions`
 		// and this session's own autoresearch/custom-tool factories stay with this session.
 		const rebindableInlineExtensionCount = options.extensions?.length ?? 0;
-		if (inlineExtensions.length > 0) {
+		if (!isolatedChild && inlineExtensions.length > 0) {
 			for (let i = 0; i < inlineExtensions.length; i++) {
 				const factory = inlineExtensions[i];
 				const sourceId = `<inline-${nextInlineExtensionIndex++}>`;
@@ -3660,7 +3774,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Process provider registrations queued during extension loading.
 		// This must happen before the runner is created so that models registered by
 		// extensions are available for model selection on session resume / fallback.
-		if (!restrictToolNames) {
+		if (!restrictToolNames && !isolatedChild) {
 			const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
 			modelRegistry.syncExtensionSources(activeExtensionSources);
 			modelRegistry.clearSourceRegistrations(new Set(activeExtensionSources));
@@ -5252,11 +5366,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// unless the effective registry winner is hidden / defaultInactive. Restricted callers own the list.
 		const alwaysInclude: string[] = restrictToolNames
 			? []
-			: [
-					...sdkCustomTools.map(t => t.name),
-					...registeredTools.map(t => t.definition.name),
-					...settingsGatedCustomEntries.keys(),
-				].filter(name => !defaultInactiveToolNames.has(name));
+			: isolatedChild
+				? sdkCustomTools.map(t => t.name)
+				: [
+						...sdkCustomTools.map(t => t.name),
+						...registeredTools.map(t => t.definition.name),
+						...settingsGatedCustomEntries.keys(),
+					].filter(name => !defaultInactiveToolNames.has(name));
 		for (const name of alwaysInclude) {
 			if (toolRegistry.has(name) && !initialToolNames.includes(name)) {
 				initialToolNames.push(name);
@@ -5523,11 +5639,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const transformProviderContext = createTransformProviderContext(
 			createSessionDateCwdReminderJournal(sessionManager),
 		);
+		const sessionOnPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) =>
+			extensionRunner.emitBeforeProviderRequest(payload, model, signal);
+		const sessionOnResponse: SimpleStreamOptions["onResponse"] = async (response, model, signal) => {
+			await extensionRunner.emitAfterProviderResponse(response, model, signal);
+		};
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
-			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
+			const transformed = await sessionOnPayload(payload, model, signal);
+			if (!options.onPayload) return transformed;
+			return (await options.onPayload(transformed ?? payload, model, signal)) ?? transformed;
 		};
 		const onResponse: SimpleStreamOptions["onResponse"] = async (response, model, signal) => {
-			await extensionRunner.emitAfterProviderResponse(response, model, signal);
+			await options.onResponse?.(response, model, signal);
+			await sessionOnResponse(response, model, signal);
 		};
 
 		const setToolUIContext = (uiContext: ExtensionUIContext, hasUI: boolean) => {
@@ -6150,6 +6274,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// streamed and parsed on the main thread.
 		session = new AgentSession({
 			cacheWarmer,
+			pruneToolDescriptions,
+			resolveInlineToolDescriptors,
 			costGate: options.costGate,
 			advisorWatchdogPrompt,
 			advisorContextPrompt,
@@ -6228,6 +6354,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			createVideoReadTool: restrictToolNames
 				? undefined
 				: async () => (await HIDDEN_TOOLS.video_read(toolSession)) ?? null,
+			createSessionSearchTool: restrictToolNames
+				? undefined
+				: async () => (await BUILTIN_TOOLS.session_search(toolSession)) ?? null,
+			createConsultTool:
+				restrictToolNames && !explicitlyRequestedToolNames?.includes("consult")
+					? undefined
+					: async () => (await BUILTIN_TOOLS.consult(toolSession)) ?? null,
+			consultUsage: toolSession.consultUsage,
 			createVibeTools:
 				(options.taskDepth ?? 0) === 0 && !options.parentTaskPrefix
 					? () => {
@@ -6243,8 +6377,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			persistentThinking,
 			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
 			imageDescriptions,
-			onPayload,
-			onResponse,
+			onPayload: sessionOnPayload,
+			onResponse: sessionOnResponse,
+			primaryOnResponse: options.onResponse ? onResponse : undefined,
 			// Side requests keep the full budget table the main turn sends, so they still
 			// share its prompt cache. Advisors only receive budgets the user has set;
 			// an unset level keeps the model's own budget. Both get Kimi format from
@@ -6256,6 +6391,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			systemPromptSources,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
+			latencyArmSnapshot: frozenLatencySnapshot,
+			dshAssignment: preparedLatency.assignment,
+			dshExecutionIds: executionIdTable(preparedLatency.assignment),
+			latencyRolloutStore,
+			allowHeadlessGoalContinuation,
 			presentationPinnedToolNames,
 			bindsMcpToEval,
 			mcpNamespaceThreshold,
@@ -7041,8 +7181,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				(["manage_skill", "learn"] as const)
 					.map(name => session.getToolByName(name))
 					.filter((tool): tool is AgentTool => tool !== undefined),
-			onPayload,
-			onResponse,
+			onPayload: sessionOnPayload,
+			onResponse: sessionOnResponse,
 			// A stopped capture spent requests nobody saw; say why it ended.
 			onCaptureStopped: stop => {
 				const message =

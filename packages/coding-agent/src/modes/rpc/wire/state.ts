@@ -63,6 +63,8 @@ export const stateDefs = {
 			timeUsedSeconds: "number",
 			createdAt: "number.integer",
 			updatedAt: "number.integer",
+			"headlessContinuationCount?": doc("number.integer", "Headless auto-continuations spent on this goal."),
+			"hostGate?": doc("unknown", "Host completion-gate state (verification, decisions, no-progress)."),
 		},
 		"A tracked goal: its objective, lifecycle status, and resource accounting.",
 	),
@@ -102,7 +104,7 @@ export const stateDefs = {
 		"Provider-neutral state of an account past its usage limit, discriminated by `stage`.",
 	),
 	AdvisorStatus: doc(
-		"'running' | 'paused' | 'quota_exhausted' | 'error' | 'no_model'",
+		"'running' | 'paused' | 'quota_exhausted' | 'error' | 'no_model' | 'same_model'",
 		"`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status.",
 	),
 	AdvisorModel: doc(

@@ -544,7 +544,6 @@ describe("resolveAgentModelPatterns", () => {
 		["@task", "openai/gpt-4o", { default: "openai/gpt-4o", task: `${SONNET}:high` }, [`${SONNET}:high`]],
 		["@task", undefined, { task: [SONNET, "zai/glm-5.2:high"] }, [SONNET, "zai/glm-5.2:high"]],
 		// Unconfigured roles inherit default / smol / slow before priority defaults.
-		["@smol", undefined, { default: "local/llama" }, ["local/llama"]],
 		["@slow", undefined, { default: "local/llama" }, ["local/llama"]],
 		["@tiny", undefined, { default: "local/default", smol: "baseten/custom-smol:max" }, ["baseten/custom-smol:max"]],
 		[
@@ -553,7 +552,6 @@ describe("resolveAgentModelPatterns", () => {
 			{ default: "local/default", slow: "baseten/custom-slow:max" },
 			["baseten/custom-slow:max"],
 		],
-		["@smol", undefined, { default: "@slow", slow: SONNET }, [SONNET]],
 	])("%s (active model %s) with roles %j → %j", (agentModel, activeModelPattern, modelRoles, expected) => {
 		const settings = roles(modelRoles);
 		expect(resolveAgentModelPatterns({ agentModel, settings, activeModelPattern })).toEqual(expected);
@@ -571,6 +569,51 @@ describe("resolveAgentModelPatterns", () => {
 		expect(patterns("@tiny", { default: "@tiny" })).toEqual(smolChain);
 		expect(patterns("@smol", { default: "@tiny" })).toEqual(smolChain);
 		expect(patterns("@tiny", { smol: "@tiny:high" })).toEqual(smolChain.map(pattern => `${pattern}:high`));
+	});
+
+	test("uses flash then grok-4.6 high for unset smol and tiny even when default is configured", () => {
+		const settings = Settings.isolated({ modelRoles: { default: "local/llama" } });
+		const smol = resolveAgentModelPatterns({ agentModel: "@smol", settings });
+		expect(smol.slice(0, 4)).toEqual([
+			"gateway/deepseek-v4.1-flash:high",
+			"deepseek-v4.1-flash",
+			"gateway/deepseek-v4-flash:max",
+			"deepseek-v4-flash",
+		]);
+		expect(smol).toContain("gateway/grok-4.6:high");
+		expect(resolveAgentModelPatterns({ agentModel: "@tiny", settings })).toEqual(smol);
+	});
+
+	test("keeps an explicit smol override ahead of the flash then grok chain", () => {
+		const settings = Settings.isolated({ modelRoles: { default: "local/llama", smol: "fast/hy3" } });
+		expect(resolveAgentModelPatterns({ agentModel: "@smol", settings })).toEqual(["fast/hy3"]);
+	});
+
+	test("expands cross-role default aliases for @slow while unset @smol uses the built-in flash chain", () => {
+		const settings = Settings.isolated({ modelRoles: { default: "@slow", slow: "anthropic/claude-sonnet-4-5" } });
+		expect(resolveAgentModelPatterns({ agentModel: "@slow", settings })).toEqual(["anthropic/claude-sonnet-4-5"]);
+		expect(resolveAgentModelPatterns({ agentModel: "@smol", settings }).slice(0, 2)).toEqual([
+			"gateway/deepseek-v4.1-flash:high",
+			"deepseek-v4.1-flash",
+		]);
+	});
+
+	test("expands a session-inherited marker inside a candidate list to the session fallback", () => {
+		const settings = Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-4-5" } });
+		expect(
+			resolveAgentModelPatterns({
+				agentModel: ["gateway/gpt-5.6-sol:xhigh", "gateway/claude-opus-5:max", "@task"],
+				settings,
+				activeModelPattern: "gateway/deepseek-v4-flash",
+			}),
+		).toEqual(["gateway/gpt-5.6-sol:xhigh", "gateway/claude-opus-5:max", "gateway/deepseek-v4-flash"]);
+	});
+
+	test("drops a session-inherited marker when no session pattern exists", () => {
+		const settings = Settings.isolated();
+		expect(resolveAgentModelPatterns({ agentModel: ["gateway/gpt-5.6-sol:xhigh", "@task"], settings })).toEqual([
+			"gateway/gpt-5.6-sol:xhigh",
+		]);
 	});
 
 	test("slow priority falls forward to Opus 4.8 before older Opus aliases", () => {

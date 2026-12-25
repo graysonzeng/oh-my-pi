@@ -733,6 +733,18 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		expect(rebuild).toHaveBeenCalledTimes(1);
 	});
 
+	it("does not auto-complete a todo when status is completed but completionKind is budget_stop", async () => {
+		await start();
+		mode.todoPhases = [{ name: "Work", tasks: [{ content: "Review the change", status: "in_progress" }] }];
+		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+			...makeLifecycle("BudgetStopReviewer", 0, "Review the change", true),
+			status: "completed",
+			completionKind: "budget_stop",
+		});
+		await settle();
+		expect(mode.todoPhases[0]?.tasks[0]?.status).toBe("in_progress");
+	});
+
 	it("does not repaint unchanged background progress after the HUD settles", async () => {
 		await start();
 		const payload = makeProgressPayload("Background", 0, "Compile", true);

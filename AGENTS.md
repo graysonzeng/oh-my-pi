@@ -355,3 +355,11 @@ Location: `packages/*/CHANGELOG.md` (per package).
 2. Run `bun run release`.
 
 The script handles version bump, CHANGELOG finalization, commit, tag, publish, and adding new `[Unreleased]` sections.
+
+## Syncing upstream main into workflow
+
+To absorb upstream `main` into `workflow`, follow `docs/workflow-sync-main.md` (merge `origin/workflow` onto a `main`-based branch, verify, fast-forward push, then local install). Never force-push `workflow`.
+
+## Standing goal: fast and good (model routing)
+
+Cut task time and cost without lowering quality. Which model does which job is defined by the user-level `~/.omp/agent/AGENTS.md` and `~/.omp/agent/config.yml`; do not restate model names here. Verification never on the cheap tier. Background, measured numbers and the re-analysis loop: `docs/design/2026-10-11-model-routing-cost-latency.md` and `docs/design/2026-10-11-omp-quality-cost-plan.md` (dated snapshots; the user-level files win on conflict). To re-measure: `omp stats --summary`, then `scripts/model-routing-report.sh [days]` and `scripts/model-routing-roles.py [days]`. Main development branch: `workflow`. `paired_evidence_ready=false` — do not claim live cost/latency wins without paired evidence.

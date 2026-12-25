@@ -127,20 +127,20 @@ describe("Context usage consolidation", () => {
 		};
 	}
 
-	it("keeps branch-local anchors safe from sibling branches", () => {
+	it("keeps branch-local anchors safe from sibling branches", async () => {
 		const { session, sessionManager, append } = createSession();
 		const parentId = append(user("hello", 1000), assistant(100, 2000));
 		append(assistant(500, 3000));
-		sessionManager.branch(parentId);
+		await sessionManager.branch(parentId);
 		append(user("active branch hello", 4000), assistant(200, 5000));
 		expect(session.getContextBreakdown()).toMatchObject({ anchored: true, usedTokens: 200 });
 	});
 
-	it("recovers correct anchor after rollback", () => {
+	it("recovers correct anchor after rollback", async () => {
 		const { session, sessionManager, append, sync } = createSession();
 		const firstId = append(user("first", 1000), assistant(150, 2000));
 		append(user("second", 3000), assistant(300, 4000));
-		sessionManager.branch(firstId);
+		await sessionManager.branch(firstId);
 		sync();
 		expect(session.getContextBreakdown()).toMatchObject({ anchored: true, usedTokens: 150 });
 	});

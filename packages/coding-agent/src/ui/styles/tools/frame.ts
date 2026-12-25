@@ -228,7 +228,7 @@ export function toolIcon(theme: Theme, name: string): string {
 /** A status glyph by name, styled as tool headers draw it (`running` is the spinner). */
 export function statusIcon(
 	cx: PaintContext,
-	icon: "success" | "error" | "warning" | "info" | "pending" | "running" | "aborted",
+	icon: "success" | "error" | "warning" | "info" | "pending" | "running" | "aborted" | "skipped",
 ): string {
 	const theme = cx.theme;
 	const symbol = (key: string, color: string): string => theme.fg(color, theme.symbols.symbol(key));
@@ -245,6 +245,8 @@ export function statusIcon(
 			return symbol("status.pending", "muted");
 		case "aborted":
 			return symbol("status.aborted", "error");
+		case "skipped":
+			return symbol("status.skipped", "muted");
 		case "running":
 			// A still spinner draws the running glyph.
 			return cx.spinnerInterval === 0 ? symbol("status.running", "accent") : spinnerGlyph(cx);

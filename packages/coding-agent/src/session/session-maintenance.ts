@@ -53,6 +53,7 @@ import {
 import {
 	DEFAULT_PRUNE_CONFIG,
 	type PruneResult,
+	type PruneConfig,
 	pruneSupersededToolResults,
 	pruneToolOutputs,
 	readToolSupersedeKey,
@@ -76,7 +77,7 @@ import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
-import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, Snowflake, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { createSpotlightClient } from "../spotlight/access";
 import type { SpotlightClient } from "../spotlight/client";
 import { cfgSpotlightThinking } from "../spotlight/settings";
@@ -98,6 +99,7 @@ import { customMessageEntryMessage } from "./transcript/transcript-entry";
 import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
+import STRUCTURED_ASSISTANT_SUMMARY_PROMPT from "../prompts/compaction/structured-assistant-summary.md" with { type: "text" };
 import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
@@ -110,6 +112,7 @@ import {
 	countShakenItems,
 	DEFAULT_COMPACTION_METHOD_ORDER,
 	DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS,
+	type EngineCompactionMethod,
 	evaluateIdleCompactionGate,
 	findCompactMode,
 	formatShakeSummary,
@@ -157,7 +160,11 @@ import {
 	RETAINED_PROMPT_BUDGET_KEY,
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
-import type { SessionManager } from "./session-manager";
+import {
+	type SessionManager,
+	type SessionManagerStateSnapshot,
+	SessionPersistenceIndeterminateError,
+} from "./session-manager";
 import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
@@ -165,6 +172,13 @@ import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./spe
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
+import {
+	type AssistantSummaryInput,
+	type AssistantSummaryOutput,
+	parseAssistantSummaries,
+	prepareStructuredCompaction,
+	type StructuredCompactionPatch,
+} from "./structured-compaction";
 
 import {
 	type CompactionSettings,
@@ -173,9 +187,31 @@ import {
 	cfgCompactionMethodOrder,
 	cfgCompactionV2RetainedMessageBudget,
 	cfgContextPromotionEnabled,
+	cfgPhaseHandoffExperiment,
 	cfgSnapcompactShape,
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
+import {
+	type ContextStrategyExperimentReceiptV1,
+	resolveSessionCompactionSettings,
+} from "./context-strategy-experiment";
+import {
+	buildPhaseHandoffCarriedFromBranch,
+	phaseHandoffHasIncompleteToolPairs,
+	phaseHandoffRewriteAlreadyApplied,
+	readLastObservedPhaseHandoff,
+	resolvePhaseHandoffBoundaryObservation,
+} from "./phase-handoff-carry";
+import {
+	type PhaseHandoffCarriedContext,
+	type PhaseHandoffPhase,
+	parsePhaseHandoffExperimentConfig,
+} from "./phase-handoff-experiment";
+import {
+	PHASE_HANDOFF_MAINTENANCE_CUSTOM_TYPE,
+	type PhaseHandoffMaintenanceResult,
+	runPhaseHandoffMaintenance,
+} from "./phase-handoff-maintenance";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity } from "./settings";
 
 export type CompactionCheckResult = Readonly<{
@@ -408,6 +444,59 @@ const PRUNE_CACHE_WARM_SUFFIX_TOKENS = 8_000;
  * still-warm prefix is busted by the flush. 90 min leaves margin over the 1h TTL.
  */
 const PRUNE_IDLE_FLUSH_MS = 90 * 60_000;
+/** Name of the bounded original-content recovery tool registered by the tools slice. */
+const READ_OMITTED_CONTENT_TOOL = "read_omitted_content";
+
+/** Absolute ceiling for one batch of structured assistant summaries. */
+const STRUCTURED_BATCH_OUTPUT_CAP_TOKENS = 4096;
+
+/**
+ * Smallest per-entry output budget worth requesting. The reply's JSON envelope
+ * alone costs ~20 tokens, so a source whose quarter-size budget falls below
+ * this cannot be summarized within it (every model stops on `length`) and
+ * would save almost nothing anyway; such entries stay verbatim.
+ */
+const STRUCTURED_MIN_ENTRY_OUTPUT_TOKENS = 64;
+
+/** Reasons a live maintenance pass may run the structured method. */
+type StructuredReason = "overflow" | "threshold" | "idle" | "incomplete" | "manual";
+/**
+ * Internal marker thrown when a structured patch is rejected at commit
+ * (stale prefix CAS, authorization veto, or budget failure) with NOTHING
+ * applied. The current reason decides recompute-vs-fallback; no history
+ * event or provider reset accompanies it.
+ */
+class StructuredPatchRejectedError extends Error {
+	constructor() {
+		super("Structured compaction patch rejected; nothing applied");
+		this.name = "StructuredPatchRejectedError";
+	}
+}
+/**
+ * Capture-time authorization snapshot for one structured patch: the model
+ * identity and budget settings that shaped preparation. The synchronous
+ * commit re-validate compares the LIVE values against this snapshot, so a
+ * model switch or budget reconfiguration invalidates the patch even when the
+ * prefix CAS (message contents) still matches.
+ */
+interface StructuredPatchSnapshot {
+	sessionId: string;
+	modelProvider: string;
+	modelId: string;
+	modelApi: Model["api"];
+	modelBaseUrl: string;
+	modelContextWindow: Model["contextWindow"];
+	modelMaxTokens: Model["maxTokens"];
+	modelTokenizer: Model["tokenizer"];
+	modelInput: string;
+	budget: {
+		thresholdPercent: number;
+		thresholdTokens: number;
+		reserveTokens: number | undefined;
+		keepRecentTokens: number;
+		methodOrder: CompactionMethod[];
+	};
+}
 
 /** How long a cold-resume submission waits for an in-flight Spotlight access probe before deciding without it. */
 const SPOTLIGHT_PROBE_WAIT_MS = 2_000;
@@ -429,17 +518,29 @@ const SNAPCOMPACT_POST_COMPACTION_TARGET = 0.6;
  *  occupancy stays under this ceiling (≥10% headroom) and reported usage stays within the window (#9235). */
 const PAYLOAD_REJECTION_OCCUPANCY_CEILING = 0.9;
 
-/** A speculation-produced compaction result, ready to commit at threshold. */
-interface ArmedSpeculation {
-	result: CompactionResult;
-	action: "context-full" | "handoff" | "remote";
-	method: CompactionMethod;
-	codexCompaction?: CodexCompactionContext;
-	/** Last branch entry covered by the speculated summary's source snapshot. */
-	snapshotLeafId: string;
-	/** Context size when speculation started; drives refresh-on-growth. */
-	contextTokensAtStart: number;
-}
+/** Discriminated union of speculation-produced, ready-to-commit payloads. */
+export type ArmedSpeculation =
+	| {
+			kind: "compaction";
+			result: CompactionResult;
+			action: "context-full" | "handoff" | "remote";
+			method: EngineCompactionMethod;
+			codexCompaction?: CodexCompactionContext;
+			/** Last branch entry covered by the speculated summary's source snapshot. */
+			snapshotLeafId: string;
+			/** Context size when speculation started; drives refresh-on-growth. */
+			contextTokensAtStart: number;
+	  }
+	| {
+			kind: "structured";
+			/** Prepared in-place rewrite plus the helper's savings estimate. */
+			patch: StructuredCompactionPatch;
+			method: "structured";
+			/** Last branch entry covered by the patch's source snapshot. */
+			snapshotLeafId: string;
+			/** Context size when speculation started; drives refresh-on-growth. */
+			contextTokensAtStart: number;
+	  };
 
 type CompactionProjectionArgs = {
 	summary: string;
@@ -650,6 +751,13 @@ export interface SessionMaintenanceHost {
 		assistant: AssistantMessage,
 		tokensRemoved: number,
 	): NonNullable<AssistantMessage["contextSnapshot"]>;
+	/**
+	 * Keep the live tool loop on the current structured goal after a mid-run
+	 * rewrite. Pass the loop's message array so a kept earlier goal message is
+	 * dropped instead of remaining the current objective.
+	 */
+	refreshLiveGoalModeContext(liveMessages?: AgentMessage[]): Promise<void>;
+	recordAnchoredHistoryRewrite(tokensRemoved: number): void;
 	getContextBreakdown(options?: {
 		contextWindow?: number;
 		pendingMessages?: AgentMessage[];
@@ -885,28 +993,17 @@ export class SessionMaintenance {
 		readonly AgentMessage[],
 		{ key: string; length: number; first: AgentMessage | undefined }
 	>();
+	/** Latest context-strategy experiment receipt (observability; not fed to the model). */
+	#lastContextStrategyExperimentReceipt: ContextStrategyExperimentReceiptV1 | undefined;
 	readonly #host: SessionMaintenanceHost;
+	/**
+	 * Prepare-time authorization snapshots keyed by patch identity (the patch
+	 * object flows unchanged from preparation to commit).
+	 */
+	readonly #structuredPatchContext = new WeakMap<StructuredCompactionPatch, StructuredPatchSnapshot>();
 
 	get #model(): Model | undefined {
 		return this.#host.model();
-	}
-
-	/**
-	 * Compaction policy in force for the active model (its `compaction.modelThresholds` entry applied).
-	 * While a retry fallback stands in for a primary that cannot replay the fallback's provider-native
-	 * compaction, the remote method is left out (soft summarization when it was the only one): the
-	 * session returns to that primary, which would otherwise stand on an older compaction and re-read
-	 * everything after it.
-	 */
-	get #compactionSettings(): CompactionSettings {
-		const settings = resolveModelCompactionSettings(this.#host.settings, this.#model);
-		const order = resolveCompactionMethodOrder(settings.methodOrder);
-		const model = this.#model;
-		if (!model || !order.includes("remote")) return settings;
-		const primary = this.#host.retryFallbackPrimary?.();
-		if (!primary || canReplayRemoteCompactionFrom(model, primary)) return settings;
-		const methodOrder = order.filter(method => method !== "remote");
-		return { ...settings, methodOrder: methodOrder.length > 0 ? methodOrder : ["soft"] };
 	}
 
 	get #tokenizer() {
@@ -941,10 +1038,306 @@ export class SessionMaintenance {
 		this.#host = host;
 	}
 
+	/**
+	 * W6: shadow-detect / optionally apply phase-handoff carry slim at a
+	 * maintenance boundary. When `deliveryExperiment.phaseHandoff` is off,
+	 * returns undefined and production compaction is unchanged. Treatment
+	 * never invents retained state — callers supply carried context; missing
+	 * required state fails open (no bulky drop). Idempotent custom entry.
+	 */
+	observePhaseHandoffBoundary(input: {
+		fromPhase: PhaseHandoffPhase;
+		toPhase: PhaseHandoffPhase;
+		explicitStageComplete?: boolean;
+		carried?: PhaseHandoffCarriedContext;
+		boundaryKey?: string;
+		rewriteApplied?: boolean;
+		rewriteSkippedReason?: string;
+		rewriteTokensFreed?: number;
+		rewriteToolResultsDropped?: number;
+		rewriteBlocksDropped?: number;
+		rewriteArtifactId?: string;
+		/**
+		 * When false, the boundary was observed but not successfully processed
+		 * (e.g. shake_failed_open). Next pass must still see the pending boundary.
+		 * Defaults to true for observe-only / terminal skip paths.
+		 */
+		boundaryProcessed?: boolean;
+	}): PhaseHandoffMaintenanceResult | undefined {
+		const raw = cfgPhaseHandoffExperiment.get(this.#host.settings);
+		const config = parsePhaseHandoffExperimentConfig(raw);
+		if (!config.enabled) return undefined;
+
+		const carried = input.carried ?? {
+			bulkyCarry: [],
+			retained: {
+				openConstraints: [],
+				modificationState: [],
+				acceptanceBasis: [],
+			},
+		};
+		const result = runPhaseHandoffMaintenance({
+			config,
+			fromPhase: input.fromPhase,
+			toPhase: input.toPhase,
+			explicitStageComplete: input.explicitStageComplete,
+			carried,
+		});
+		try {
+			this.#host.sessionManager.appendCustomEntry(PHASE_HANDOFF_MAINTENANCE_CUSTOM_TYPE, {
+				shadow: result.shadow,
+				applied: result.apply.applied,
+				droppedBulkyCount: result.apply.droppedBulkyCount,
+				fallbackReason: result.apply.receipt.fallbackReason,
+				shouldRewriteContext: result.shouldRewriteContext,
+				boundaryKey: input.boundaryKey ?? `${input.fromPhase}->${input.toPhase}`,
+				rewriteApplied: input.rewriteApplied === true,
+				boundaryProcessed: input.boundaryProcessed !== false,
+				...(input.rewriteSkippedReason ? { rewriteSkippedReason: input.rewriteSkippedReason } : {}),
+				...(input.rewriteTokensFreed !== undefined ? { rewriteTokensFreed: input.rewriteTokensFreed } : {}),
+				...(input.rewriteToolResultsDropped !== undefined
+					? { rewriteToolResultsDropped: input.rewriteToolResultsDropped }
+					: {}),
+				...(input.rewriteBlocksDropped !== undefined ? { rewriteBlocksDropped: input.rewriteBlocksDropped } : {}),
+				...(input.rewriteArtifactId ? { rewriteArtifactId: input.rewriteArtifactId } : {}),
+				claimedLiveWin: false,
+				recordedAt: result.shadow.recordedAt,
+			});
+		} catch (error) {
+			logger.debug("phase_handoff_maintenance persist failed open", { error: String(error) });
+		}
+		return result;
+	}
+
+	/**
+	 * W6 production path: observe natural phase boundaries from the live branch,
+	 * build semantic retain state, and when treatment says `shouldRewriteContext`,
+	 * consume it via the existing `shake("elide")` owner (idempotent, fail-open).
+	 * Flag off → identical to pre-Batch2 (no observe, no rewrite). Never claims
+	 * live cost wins; records shake tokens/drops into the observe custom entry.
+	 */
+	async applyPhaseHandoffAtMaintenanceBoundary(): Promise<{
+		observed: boolean;
+		rewritten: boolean;
+		shouldRewriteContext: boolean;
+		rewriteSkippedReason?: string;
+	}> {
+		const raw = cfgPhaseHandoffExperiment.get(this.#host.settings);
+		const config = parsePhaseHandoffExperimentConfig(raw);
+		if (!config.enabled) {
+			return { observed: false, rewritten: false, shouldRewriteContext: false };
+		}
+
+		// Single-factor mutex: refuse when A/B delivery experiments are also on.
+		const readDedupeOn = this.#host.settings.get("deliveryExperiment.readDedupe.enabled" as never) === true;
+		const stablePrefixOn = this.#host.settings.get("deliveryExperiment.stablePrefixCache.enabled" as never) === true;
+		if (readDedupeOn || stablePrefixOn) {
+			return {
+				observed: false,
+				rewritten: false,
+				shouldRewriteContext: false,
+				rewriteSkippedReason: "multi_factor_rejected",
+			};
+		}
+
+		const branch = this.#host.sessionManager.getBranch();
+		const boundary = resolvePhaseHandoffBoundaryObservation(branch);
+		const carried = buildPhaseHandoffCarriedFromBranch(branch);
+		const preview = runPhaseHandoffMaintenance({
+			config,
+			fromPhase: boundary.fromPhase,
+			toPhase: boundary.toPhase,
+			explicitStageComplete: boundary.explicitStageComplete,
+			carried,
+		});
+
+		// No natural boundary and no actionable phase movement → stay silent
+		// (avoids unknown→unknown theater on every checkCompaction).
+		const last = readLastObservedPhaseHandoff(branch);
+		const phaseMoved = !last || last.toPhase !== boundary.toPhase;
+		const actionablePhase = boundary.toPhase !== "unknown";
+		if (!preview.shadow.boundaryDetected && !preview.shouldRewriteContext && !(phaseMoved && actionablePhase)) {
+			return { observed: true, rewritten: false, shouldRewriteContext: false };
+		}
+
+		// Incomplete tool-call pairs must not be silently dropped — fail open.
+		if (phaseHandoffHasIncompleteToolPairs(carried.retained)) {
+			this.observePhaseHandoffBoundary({
+				fromPhase: boundary.fromPhase,
+				toPhase: boundary.toPhase,
+				explicitStageComplete: boundary.explicitStageComplete,
+				carried,
+				boundaryKey: boundary.boundaryKey,
+				rewriteApplied: false,
+				rewriteSkippedReason: "incomplete_tool_pairs",
+			});
+			return {
+				observed: true,
+				rewritten: false,
+				shouldRewriteContext: false,
+				rewriteSkippedReason: "incomplete_tool_pairs",
+			};
+		}
+
+		// Idempotent: same boundary already rewritten → record skip, no second shake.
+		if (preview.shouldRewriteContext && phaseHandoffRewriteAlreadyApplied(branch, boundary.boundaryKey)) {
+			this.observePhaseHandoffBoundary({
+				fromPhase: boundary.fromPhase,
+				toPhase: boundary.toPhase,
+				explicitStageComplete: boundary.explicitStageComplete,
+				carried,
+				boundaryKey: boundary.boundaryKey,
+				rewriteApplied: false,
+				rewriteSkippedReason: "already_rewritten",
+			});
+			return {
+				observed: true,
+				rewritten: false,
+				shouldRewriteContext: false,
+				rewriteSkippedReason: "already_rewritten",
+			};
+		}
+
+		if (!preview.shouldRewriteContext) {
+			this.observePhaseHandoffBoundary({
+				fromPhase: boundary.fromPhase,
+				toPhase: boundary.toPhase,
+				explicitStageComplete: boundary.explicitStageComplete,
+				carried,
+				boundaryKey: boundary.boundaryKey,
+				rewriteApplied: false,
+			});
+			return { observed: true, rewritten: false, shouldRewriteContext: false };
+		}
+
+		try {
+			// Auto rewrite only when recover artifact save succeeds. Without
+			// requireArtifact, allocate/write failure still elides into a
+			// placeholder with no recover address and the original body is gone.
+			const shakeResult = await this.shake("elide", {
+				config: DEFAULT_SHAKE_CONFIG,
+				toolResultsOnly: true,
+				requireArtifact: true,
+			});
+			const rewritten =
+				shakeResult.toolResultsDropped + shakeResult.blocksDropped > 0 || shakeResult.tokensFreed > 0;
+			if (rewritten && !shakeResult.artifactId) {
+				// Defensive: requireArtifact should have thrown; never advance boundary.
+				this.observePhaseHandoffBoundary({
+					fromPhase: boundary.fromPhase,
+					toPhase: boundary.toPhase,
+					explicitStageComplete: boundary.explicitStageComplete,
+					carried,
+					boundaryKey: boundary.boundaryKey,
+					rewriteApplied: false,
+					rewriteSkippedReason: "shake_failed_open",
+					boundaryProcessed: false,
+				});
+				return {
+					observed: true,
+					rewritten: false,
+					shouldRewriteContext: true,
+					rewriteSkippedReason: "shake_failed_open",
+				};
+			}
+			this.observePhaseHandoffBoundary({
+				fromPhase: boundary.fromPhase,
+				toPhase: boundary.toPhase,
+				explicitStageComplete: boundary.explicitStageComplete,
+				carried: {
+					bulkyCarry: rewritten ? [] : carried.bulkyCarry,
+					retained: carried.retained,
+				},
+				boundaryKey: boundary.boundaryKey,
+				rewriteApplied: rewritten,
+				rewriteSkippedReason: rewritten ? undefined : "shake_noop",
+				rewriteTokensFreed: shakeResult.tokensFreed,
+				rewriteToolResultsDropped: shakeResult.toolResultsDropped,
+				rewriteBlocksDropped: shakeResult.blocksDropped,
+				rewriteArtifactId: shakeResult.artifactId,
+				boundaryProcessed: true,
+			});
+			return {
+				observed: true,
+				rewritten,
+				shouldRewriteContext: true,
+				rewriteSkippedReason: rewritten ? undefined : "shake_noop",
+			};
+		} catch (error) {
+			// shake rolls back entry mutations on persist failure; fail open here.
+			// Keep the boundary pending so the next maintenance pass retries
+			// (do not advance fromPhase → toPhase as successfully processed).
+			logger.debug("phase_handoff rewrite via shake failed open", { error: String(error) });
+			this.observePhaseHandoffBoundary({
+				fromPhase: boundary.fromPhase,
+				toPhase: boundary.toPhase,
+				explicitStageComplete: boundary.explicitStageComplete,
+				carried,
+				boundaryKey: boundary.boundaryKey,
+				rewriteApplied: false,
+				rewriteSkippedReason: "shake_failed_open",
+				boundaryProcessed: false,
+			});
+			return {
+				observed: true,
+				rewritten: false,
+				shouldRewriteContext: true,
+				rewriteSkippedReason: "shake_failed_open",
+			};
+		}
+	}
+
+	/**
+	 * Compaction settings as seen by SessionMaintenance, including an opt-in
+	 * single-factor context-strategy experiment overlay (P1-3). Defaults match
+	 * {@link cfgCompaction} when the experiment is off. Threshold and reserve
+	 * treatments need a context window to prove the overlay is honored; when
+	 * omitted, the active model window is used.
+	 * Fail-closed outcomes (multi-factor, unfit tier, …) stay on control and are
+	 * logged once per distinct reason/fingerprint so operators can tell treatment
+	 * was requested but not applied.
+	 * While a retry fallback stands in for a primary that cannot replay the fallback's provider-native
+	 * compaction, the remote method is left out (soft summarization when it was the only one): the
+	 * session returns to that primary, which would otherwise stand on an older compaction and re-read
+	 * everything after it.
+	 */
+	#compactionSettings(contextWindow?: number): CompactionSettings {
+		const resolution = resolveSessionCompactionSettings({
+			settings: this.#host.settings,
+			base: resolveModelCompactionSettings(this.#host.settings, this.#model),
+			contextWindow: contextWindow ?? this.#model?.contextWindow ?? undefined,
+		});
+		const prev = this.#lastContextStrategyExperimentReceipt;
+		this.#lastContextStrategyExperimentReceipt = resolution.receipt;
+		if (
+			resolution.receipt.enabled &&
+			!resolution.applied &&
+			resolution.fallbackReason &&
+			resolution.fallbackReason !== "disabled" &&
+			resolution.fallbackReason !== "factor_none" &&
+			(prev?.fallbackReason !== resolution.fallbackReason ||
+				prev?.configFingerprint !== resolution.receipt.configFingerprint)
+		) {
+			logger.warn("Context strategy experiment fell back to control", {
+				factor: resolution.factor,
+				reason: resolution.fallbackReason,
+				source: resolution.source,
+			});
+		}
+		const settings = resolution.settings;
+		const order = resolveCompactionMethodOrder(settings.methodOrder);
+		const model = this.#model;
+		if (!model || !order.includes("remote")) return settings;
+		const primary = this.#host.retryFallbackPrimary?.();
+		if (!primary || canReplayRemoteCompactionFrom(model, primary)) return settings;
+		const methodOrder = order.filter(method => method !== "remote");
+		return { ...settings, methodOrder: methodOrder.length > 0 ? methodOrder : ["soft"] };
+	}
+
 	/** Experimental rollover is safe only when the current effective tool surface can recover its state. */
 	#usesExperimentalContextManagement(): boolean {
 		return (
-			this.#compactionSettings.experimentalContextManagement === true &&
+			this.#compactionSettings().experimentalContextManagement === true &&
 			this.#host.hasExperimentalContextRolloverTools()
 		);
 	}
@@ -956,7 +1349,7 @@ export class SessionMaintenance {
 	 */
 	#maybeQueueExperimentalNotesReminder(contextTokens: number, contextWindow: number): void {
 		if (!this.#usesExperimentalContextManagement()) return;
-		const settings = this.#compactionSettings;
+		const settings = this.#compactionSettings(contextWindow);
 		if (!settings.enabled || this.isCompacting) return;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
 		if (contextTokens >= thresholdTokens) return;
@@ -1046,52 +1439,774 @@ export class SessionMaintenance {
 		const planMatcher = createPlanReadMatcher(() => this.#host.planReferencePath());
 		return { ...config, protectedTools: [...config.protectedTools, planMatcher] };
 	}
+	/**
+	 * Whether the session's live, filtered tool set exposes the bounded
+	 * original-content recovery tool. This is the authorization gate for the
+	 * `structured` method: recovery data is only as good as the current tool
+	 * subset allows, and both omission and armed-commit are refused when the
+	 * tool is dynamically removed (design §5.1/§5.3).
+	 */
+	#structuredRecoveryToolAvailable(): boolean {
+		return this.#host.agent.state.tools.some(tool => tool.name === READ_OMITTED_CONTENT_TOOL);
+	}
 
 	/**
-	 * Durably commit a prune pass, restoring the blanked results when the rewrite
-	 * fails so live context never diverges from the history its derived state
-	 * (advisor prefix, todo phases, provider sessions) was built from.
+	 * First-omission ownership gate: while `structured` is configured and the
+	 * recovery tool is actually callable, the per-turn stale/ordinary prune
+	 * passes must NOT destructively overwrite tool results before structured
+	 * sees them — structured performs the first omission itself and preserves
+	 * the original content. Shared by the success-pass, idle and tool-loop
+	 * pre-prune call sites. When structured is absent or recovery is
+	 * unavailable, existing prune maintenance behavior is unchanged.
 	 */
-	/** Persists a prune (undoing it if the rewrite fails) and rebuilds the live context from the rewritten branch. */
-	async #persistPrune(result: PruneResult, advisorRebaseReason: string): Promise<void> {
+	#structuredOwnsFirstOmission(): boolean {
+		const settings = this.#compactionSettings();
+		if (!settings.enabled) return false;
+		return (
+			resolveCompactionMethodOrder(settings.methodOrder).includes("structured") &&
+			this.#structuredRecoveryToolAvailable()
+		);
+	}
+
+	/**
+	 * Structured sub-configuration of the shared tool-output prune engine:
+	 * addressable recording (original content saved before replacement, entry
+	 * ID kept in the notice, savings measured from that notice), no
+	 * useless/superseded exceptions, no per-turn cache-warm suffix limit
+	 * (formal compaction rebuilds the provider cache anyway), plan/skill/tool
+	 * protections plus the recovery tool itself — its results must never be
+	 * re-elided destructively.
+	 */
+	#structuredPruneConfig(keepBoundaryId: string | undefined): PruneConfig {
+		return this.#withPlanProtection({
+			...DEFAULT_PRUNE_CONFIG,
+			addressable: true,
+			pruneUseless: false,
+			keepBoundaryId,
+			protectedTools: [...DEFAULT_PRUNE_CONFIG.protectedTools, READ_OMITTED_CONTENT_TOOL],
+		});
+	}
+
+	/**
+	 * Overflow/incomplete passes exclude the doomed failed assistant turn from
+	 * BOTH arms: the retry prompt will not include it, so its tokens must not
+	 * gate whether a patch can close the gap against the retry-fit target.
+	 * The same exclusion applies at prepare time and inside the commit
+	 * validate, so the budget math never counts a turn that is dropped before
+	 * the retry.
+	 */
+	#structuredCurrentTokens(reason: StructuredReason, triggerContextTokens?: number): number {
+		const contextWindow = this.#model?.contextWindow ?? 0;
+		const excluded = this.#structuredExcludedAssistant(reason);
+		const storedTokens = Math.max(
+			0,
+			this.#estimateStoredContextTokens() -
+				(excluded ? this.#tokenizer.countMessage(excluded, { excludeEncryptedReasoning: true }) : 0),
+		);
+		if (typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)) {
+			const providerTokens = Math.max(
+				0,
+				triggerContextTokens - (excluded ? this.#tokenizer.countMessage(excluded) : 0),
+			);
+			return compactionContextTokens(providerTokens, storedTokens);
+		}
+		const providerTokens = Math.max(
+			0,
+			(this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) -
+				(excluded ? this.#tokenizer.countMessage(excluded) : 0),
+		);
+		return compactionContextTokens(providerTokens, storedTokens);
+	}
+
+	/**
+	 * The failed assistant turn a recovery (overflow/incomplete) pass will drop
+	 * before retrying: the last live assistant message whose stop reason
+	 * matches the recovery class. Undefined for non-recovery reasons.
+	 */
+	#structuredExcludedAssistant(reason: StructuredReason): AssistantMessage | undefined {
+		if (reason !== "overflow" && reason !== "incomplete") return undefined;
+		const messages = this.#host.messages();
+		for (let index = messages.length - 1; index >= 0; index--) {
+			const message = messages[index];
+			if (message.role !== "assistant") continue;
+			const assistant = message as AssistantMessage;
+			if (assistant.stopReason === "error" || (reason === "incomplete" && assistant.stopReason === "length")) {
+				return assistant;
+			}
+			return undefined;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Reason-specific post-commit target for structured patches. Threshold and
+	 * tool-loop passes must land at or below the recovery band so the existing
+	 * headroom check can auto-continue; overflow/incomplete (retry fit),
+	 * manual and idle passes only need the visible request to fit the usable
+	 * window (contextWindow − reserve). These are deliberately distinct from
+	 * each other just like the existing recovery-band vs retry-fit split.
+	 */
+	#structuredTargetTokens(reason: StructuredReason): number {
+		const contextWindow = this.#model?.contextWindow ?? 0;
+		const settings = this.#compactionSettings(contextWindow);
+		if (reason === "threshold") {
+			const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
+			return Math.floor(thresholdTokens * COMPACTION_RECOVERY_BAND);
+		}
+		return Math.max(0, contextWindow - resolveBudgetReserveTokens(contextWindow, settings));
+	}
+
+	/**
+	 * Prepare a structured patch against the live reason budget: deterministic
+	 * elision first, assistant-entry summaries only when deterministic savings
+	 * cannot reach the target. Returns undefined when no usable candidate
+	 * exists; throws on abort or requested-summary failure (callers own the
+	 * fallback policy). The helper's savings are not completion evidence — the
+	 * whole patch is revalidated on the live request at commit.
+	 */
+	async #prepareStructuredPatch(
+		reason: StructuredReason,
+		triggerContextTokens: number | undefined,
+		signal: AbortSignal,
+	): Promise<StructuredCompactionPatch | undefined> {
+		const model = this.#model;
+		if (!model) return undefined;
+		const snapshot = this.#structuredCaptureSnapshot();
+		if (!snapshot) return undefined;
+		const branch = this.#host.sessionManager.getBranch();
+		const keepBoundaryId = getLatestCompactionEntry(branch)?.firstKeptEntryId;
+		const currentTokens = this.#structuredCurrentTokens(reason, triggerContextTokens);
+		const targetTokens = this.#structuredTargetTokens(reason);
+		const patch = await prepareStructuredCompaction({
+			entries: branch,
+			tokenizer: this.#tokenizer,
+			pruneConfig: this.#structuredPruneConfig(keepBoundaryId),
+			targetTokens,
+			currentTokens,
+			signal,
+			summarize: (entries, entriesSignal) => this.#summarizeStructuredEntries(entries, entriesSignal),
+		});
+		// Authorize the exact patch object at commit: model identity and budget
+		// settings are captured NOW so the commit validate can reject a later
+		// model switch or reconfiguration even when the prefix CAS matches.
+		if (patch) this.#structuredPatchContext.set(patch, snapshot);
+		return patch;
+	}
+
+	/**
+	 * Synchronous full re-validation run INSIDE the commit CAS while the
+	 * serialized owner is held (after the prefix compare). Nothing is memoized
+	 * before the owner: the current provider-anchored budget, per-replacement
+	 * deltas on the CURRENT branch (so entries appended while queued are
+	 * counted), the prepare-time model/budget snapshot, and the current tool
+	 * authorization are all recalculated synchronously here. Per-replacement
+	 * deltas are summed signed — a replacement that grew its visible content
+	 * counts against the gain instead of being silently clamped. The failed
+	 * assistant turn excluded from recovery budgets (overflow/incomplete) is
+	 * excluded here too. Side-effect free; the atomic batch may call this
+	 * exactly once after its serialized compare.
+	 */
+	#structuredCommitValid(patch: StructuredCompactionPatch, reason: StructuredReason): boolean {
+		const settings = this.#compactionSettings();
+		if (!settings.enabled || !this.#model) return false;
+		if (!resolveCompactionMethodOrder(settings.methodOrder).includes("structured")) return false;
+		if (!this.#structuredRecoveryToolAvailable()) return false;
+		const snapshot = this.#structuredPatchContext.get(patch);
+		if (!snapshot || !this.#structuredSnapshotStillCurrent(snapshot)) return false;
+		const targetTokens = this.#structuredTargetTokens(reason);
+		const currentTokens = this.#structuredCurrentTokens(reason);
+		const branch = this.#host.sessionManager.getBranch();
+		let saved = 0;
+		for (const replacement of patch.rewrite.replacements) {
+			const entry = branch.find(entry => entry.id === replacement.id);
+			if (entry?.type !== "message") continue;
+			saved +=
+				this.#tokenizer.countMessage(entry.message, { excludeEncryptedReasoning: true }) -
+				this.#tokenizer.countMessage(replacement.message, { excludeEncryptedReasoning: true });
+		}
+		return saved > 0 && currentTokens - saved <= targetTokens;
+	}
+
+	/**
+	 * Capture the model identity and budget settings that shape one patch.
+	 * Undefined when no model is active — such a patch must never be built.
+	 */
+	#structuredCaptureSnapshot(): StructuredPatchSnapshot | undefined {
+		const model = this.#model;
+		if (!model) return undefined;
+		const settings = this.#compactionSettings(model.contextWindow ?? undefined);
+		return {
+			sessionId: this.#host.sessionId(),
+			modelProvider: model.provider,
+			modelId: model.id,
+			modelApi: model.api,
+			modelBaseUrl: model.baseUrl,
+			modelContextWindow: model.contextWindow,
+			modelMaxTokens: model.maxTokens,
+			modelTokenizer: model.tokenizer,
+			modelInput: model.input.join("\u0000"),
+			budget: {
+				thresholdPercent: settings.thresholdPercent,
+				thresholdTokens: settings.thresholdTokens,
+				reserveTokens: settings.reserveTokens,
+				keepRecentTokens: settings.keepRecentTokens,
+				methodOrder: [...settings.methodOrder],
+			},
+		};
+	}
+
+	/**
+	 * Whether the live model identity and budget settings still match a
+	 * patch's capture-time snapshot (order-sensitive for `methodOrder`).
+	 */
+	#structuredSnapshotStillCurrent(snapshot: StructuredPatchSnapshot): boolean {
+		if (snapshot.sessionId !== this.#host.sessionId()) return false;
+		const model = this.#model;
+		if (!model) return false;
+		if (model.provider !== snapshot.modelProvider || model.id !== snapshot.modelId) return false;
+		if (
+			model.api !== snapshot.modelApi ||
+			model.baseUrl !== snapshot.modelBaseUrl ||
+			model.contextWindow !== snapshot.modelContextWindow ||
+			model.maxTokens !== snapshot.modelMaxTokens ||
+			model.tokenizer !== snapshot.modelTokenizer ||
+			model.input.join("\u0000") !== snapshot.modelInput
+		)
+			return false;
+		const settings = this.#compactionSettings(model.contextWindow ?? undefined);
+		const budget = snapshot.budget;
+		return (
+			settings.thresholdPercent === budget.thresholdPercent &&
+			settings.thresholdTokens === budget.thresholdTokens &&
+			settings.reserveTokens === budget.reserveTokens &&
+			settings.keepRecentTokens === budget.keepRecentTokens &&
+			settings.methodOrder.join("\u0000") === budget.methodOrder.join("\u0000")
+		);
+	}
+
+	/**
+	 * First candidate in the compaction model chain with usable credentials;
+	 * undefined when none can serve.
+	 */
+	async #firstUsableStructuredCandidate(candidates: Model[], signal: AbortSignal): Promise<Model | undefined> {
+		const settings = this.#compactionSettings();
+		for (const candidate of candidates) {
+			signal.throwIfAborted();
+			if (
+				(candidate.maxTokens ?? STRUCTURED_BATCH_OUTPUT_CAP_TOKENS) <= 0 ||
+				candidate.contextWindow === null ||
+				candidate.contextWindow - resolveBudgetReserveTokens(candidate.contextWindow, settings) <= 0
+			)
+				continue;
+			try {
+				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal });
+				signal.throwIfAborted();
+				if (apiKey) return candidate;
+			} catch {
+				signal.throwIfAborted();
+			}
+		}
+		return undefined;
+	}
+
+	#structuredSystemPrompt(maxOutputTokens: number): string {
+		return prompt.render(STRUCTURED_ASSISTANT_SUMMARY_PROMPT, { maxOutputTokens });
+	}
+
+	#structuredSummaryContext(batch: readonly AssistantSummaryInput[], maxTokens: number): Context {
+		const input = this.#host.obfuscateTextForProvider(JSON.stringify({ entries: batch }));
+		if (input === undefined) throw new Error("Structured summary input is unavailable");
+		return {
+			systemPrompt: [this.#structuredSystemPrompt(maxTokens)],
+			messages: [{ role: "user", content: [{ type: "text", text: input }], timestamp: Date.now() }],
+			tools: [],
+		};
+	}
+
+	async #summarizeStructuredEntries(
+		entries: readonly AssistantSummaryInput[],
+		signal: AbortSignal,
+	): Promise<readonly AssistantSummaryOutput[]> {
+		if (entries.length === 0) return [];
+		const candidates = this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
+		const windowModel = await this.#firstUsableStructuredCandidate(candidates, signal);
+		if (!windowModel) throw this.#buildCompactionAuthError();
+		const tokenizer = new Tokenizer(windowModel);
+		const settings = this.#compactionSettings();
+		const contextWindow = windowModel.contextWindow ?? 0;
+		const outputLimit = windowModel.maxTokens ?? STRUCTURED_BATCH_OUTPUT_CAP_TOKENS;
+		const usableWindow = contextWindow - resolveBudgetReserveTokens(contextWindow, settings);
+		if (usableWindow <= 0) return [];
+		const fits = (context: Context, outputCap: number): boolean =>
+			tokenizer.countTokens(context.systemPrompt ?? []) + tokenizer.countMessages(context.messages) + outputCap <=
+			usableWindow;
+		const outputs: AssistantSummaryOutput[] = [];
+		let batch: AssistantSummaryInput[] = [];
+		let batchInputTokens = 0;
+		const flush = async (): Promise<void> => {
+			if (batch.length === 0) return;
+			outputs.push(...(await this.#summarizeStructuredBatch(batch, signal)));
+			batch = [];
+			batchInputTokens = 0;
+		};
+		for (const entry of entries) {
+			signal.throwIfAborted();
+			const entryTokens = tokenizer.countTokens(entry.text);
+			const singleCap = Math.min(STRUCTURED_BATCH_OUTPUT_CAP_TOKENS, outputLimit, Math.floor(entryTokens / 4));
+			// Sources too short for a completable summary and individually
+			// oversized sources are skipped, never truncated and represented as
+			// if the model summarized their complete text.
+			if (
+				singleCap < STRUCTURED_MIN_ENTRY_OUTPUT_TOKENS ||
+				!fits(this.#structuredSummaryContext([entry], singleCap), singleCap)
+			)
+				continue;
+			if (batch.length > 0) {
+				const cap = Math.min(
+					STRUCTURED_BATCH_OUTPUT_CAP_TOKENS,
+					outputLimit,
+					Math.floor((batchInputTokens + entryTokens) / 4),
+				);
+				if (!fits(this.#structuredSummaryContext([...batch, entry], cap), cap)) await flush();
+			}
+			batch.push(entry);
+			batchInputTokens += entryTokens;
+		}
+		await flush();
+		return outputs;
+	}
+
+	async #summarizeStructuredBatch(
+		batch: readonly AssistantSummaryInput[],
+		signal: AbortSignal,
+	): Promise<readonly AssistantSummaryOutput[]> {
+		const settings = this.#compactionSettings();
+		let lastError: unknown;
+		for (const candidate of this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable())) {
+			signal.throwIfAborted();
+			try {
+				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal });
+				signal.throwIfAborted();
+				if (!apiKey) continue;
+				const tokenizer = new Tokenizer(candidate);
+				const inputTokens = tokenizer.countTokens(batch.map(entry => entry.text));
+				const cap = Math.min(
+					STRUCTURED_BATCH_OUTPUT_CAP_TOKENS,
+					candidate.maxTokens ?? STRUCTURED_BATCH_OUTPUT_CAP_TOKENS,
+					Math.floor(inputTokens / 4),
+				);
+				const contextWindow = candidate.contextWindow ?? 0;
+				const usableWindow = contextWindow - resolveBudgetReserveTokens(contextWindow, settings);
+				if (cap <= 0 || usableWindow <= 0) continue;
+				const context = this.#structuredSummaryContext(batch, cap);
+				const requestTokens =
+					tokenizer.countTokens(context.systemPrompt ?? []) + tokenizer.countMessages(context.messages);
+				if (requestTokens + cap > usableWindow) continue;
+				const text = await this.#structuredOneShot(candidate, context, cap, signal);
+				signal.throwIfAborted();
+				return parseAssistantSummaries(text, batch, tokenizer, cap);
+			} catch (error) {
+				if (signal.aborted) throw error;
+				lastError = error;
+			}
+		}
+		if (lastError !== undefined) throw lastError;
+		throw this.#buildCompactionAuthError();
+	}
+
+	async #structuredOneShot(model: Model, context: Context, maxTokens: number, signal: AbortSignal): Promise<string> {
+		const stream = await this.#host.sideStreamFn(model, context, {
+			apiKey: this.#host.modelRegistry.resolver(model, this.#host.sessionId()),
+			sessionId: `${this.#host.sessionId()}:struct:${Snowflake.next()}`,
+			promptCacheKey: this.#host.agent.promptCacheKey ?? this.#host.agent.sessionId,
+			preferWebsockets: this.#host.preferWebsockets(model),
+			providerSessionState: this.#host.providerSessionState,
+			disableReasoning: true,
+			maxTokens,
+			signal,
+		});
+		let completed: string | undefined;
+		for await (const event of stream) {
+			if (event.type === "error") {
+				signal.throwIfAborted();
+				throw new Error(event.error.errorMessage || "Structured summary request failed");
+			}
+			if (event.type === "done") {
+				if (event.reason !== "stop")
+					throw new Error("Structured summary request did not complete within its output budget");
+				completed = event.message.content
+					.filter(block => block.type === "text")
+					.map(block => block.text)
+					.join("");
+			}
+		}
+		if (completed === undefined) throw new Error("Structured summary stream ended without a completed response");
+		return completed;
+	}
+	/**
+	 * Rebuild the live agent context and provider sessions after an applied
+	 * structured rewrite: same post-rewrite bookkeeping as the shake tail, with
+	 * exactly one provider rebase/reset for the committed history.
+	 */
+	#syncAfterStructuredRewrite(): void {
+		const sessionContext = this.#host.buildDisplaySessionContext();
+		this.#host.agent.replaceMessages(sessionContext.messages);
+		this.#host.rebaseAfterCompaction();
+		this.#host.resetAdvisorRuntimes("structured-compaction");
+		this.#host.syncTodoPhasesFromBranch();
+		this.#host.closeCodexProviderSessionsForHistoryRewrite();
+	}
+
+	/**
+	 * Account for the committed patch using its immutable preimages. Live
+	 * entries already contain the replacements here; comparing them would
+	 * incorrectly report zero savings and leave the provider anchor stale.
+	 */
+	#recordStructuredRewrite(patch: StructuredCompactionPatch): number {
+		let removed = 0;
+		for (const replacement of patch.rewrite.replacements) {
+			const entry = patch.rewrite.prefix.find(entry => entry.id === replacement.id);
+			if (entry?.type !== "message") continue;
+			const before = this.#tokenizer.countMessage(entry.message, { excludeEncryptedReasoning: true });
+			const after = this.#tokenizer.countMessage(replacement.message, { excludeEncryptedReasoning: true });
+			removed += before - after;
+		}
+		if (removed > 0) this.#host.recordAnchoredHistoryRewrite(removed);
+		return removed;
+	}
+
+	/**
+	 * Shared auto-maintenance commit tail for a structured patch: applies the
+	 * in-place message rewrite through the serialized owner (prefix CAS,
+	 * synchronous authorization/budget validate, preimage rollback + repair on
+	 * failure), syncs committed history and agent messages, rebases/resets the
+	 * provider session exactly once, then runs the reason-specific progress
+	 * guard (retry fit / recovery band with the tiered dead-end rescue),
+	 * emits `auto_compaction_end`, and schedules the follow-up turn.
+	 *
+	 * Commit facts are separate from caller cancellation: a commit that lands
+	 * even though the caller aborted after application still synchronizes
+	 * history/provider and truthfully propagates `historyRewritten: true`
+	 * before terminating cancelled with no success notification, fallback,
+	 * auto-resume or retry. A rejected patch (stale CAS, veto, or budget)
+	 * returns `"rejected"` with nothing applied. Indeterminate persistence
+	 * failure retains the latch, never claims commit success or consistency,
+	 * and does NOT advance to another method.
+	 */
+	async #commitStructuredAutoResult(args: {
+		patch: StructuredCompactionPatch;
+		reason: "overflow" | "threshold" | "idle" | "incomplete";
+		willRetry: boolean;
+		generation: number;
+		shouldAutoContinue: boolean;
+		terminalTextAnswer: boolean;
+		suppressContinuation: boolean;
+		fallbackFromShake: boolean;
+		idleTrigger?: IdleCompactionTrigger;
+		fallbackFromMethod?: CompactionMethod;
+		detachPostCommit: boolean;
+		pendingContextTokens?: number;
+		autoCompactionSignal: AbortSignal;
+		onCommitted: () => void;
+	}): Promise<CompactionCheckResult | "rejected"> {
+		const { patch, reason, willRetry, detachPostCommit, autoCompactionSignal } = args;
+		const emitAuto = this.#autoCompactionEmitter("structured", args.idleTrigger);
+		// The usage anchor is message metadata too. Keep its update and the
+		// provider/message synchronization inside the same mutation lease.
+		return await this.#host.sessionManager.runExclusive<CompactionCheckResult | "rejected">(
+			async () => {
+				let committed = false;
+				try {
+					committed = await this.#host.sessionManager.runExclusive(
+						() =>
+							this.#host.sessionManager.rewriteMessageEntriesAtomically(
+								patch.rewrite,
+								// Fully synchronous re-validation INSIDE the owner after the
+								// CAS prefix compare: current budget, signed real deltas,
+								// tool authorization, and the prepare-time model/budget
+								// snapshot are recomputed, never memoized before admission.
+								() => this.#structuredCommitValid(patch, reason),
+							),
+						{ signal: autoCompactionSignal },
+					);
+				} catch (error) {
+					if (error instanceof SessionPersistenceIndeterminateError) {
+						// Latch retained, consistency pending: rethrow so the existing
+						// stop path handles it. No commit claim, no success/fallback end
+						// event, no method advance — only existing recovery may restore
+						// consistency before new attempts.
+						throw error;
+					}
+					throw error; // outer runner handles abort/admission and fallback
+				}
+				if (!committed) {
+					// Stale/rejected patch: nothing applied — no history event, no
+					// rewritten flag, no provider reset. The current reason decides
+					// recompute-vs-fallback in the caller.
+					return "rejected";
+				}
+				args.onCommitted();
+				// From here on the commit facts stand: any ordinary abort (caller or
+				// post-commit step), extension callback, or postcheck failure must still
+				// terminate with `historyRewritten: true` and NEVER fall back,
+				// auto-resume, or retry on top of the committed rewrite — the marker is
+				// set before these steps so the outer runner cannot advance. Only an
+				// indeterminate persistence error propagates (the stop path owns it).
+				try {
+					this.#recordStructuredRewrite(patch);
+					this.#syncAfterStructuredRewrite();
+					// Post-apply abort: commit facts are separate from caller
+					// cancellation. History/provider are already synchronized above;
+					// report the committed rewrite truthfully and terminate cancelled
+					// with no success event, fallback, auto-resume or retry.
+					if (autoCompactionSignal.aborted) {
+						await emitAuto(
+							{
+								type: "auto_compaction_end",
+								action: "structured",
+								result: undefined,
+								aborted: true,
+								willRetry: false,
+							},
+							detachPostCommit,
+						);
+						return { ...COMPACTION_CHECK_NONE, historyRewritten: true };
+					}
+
+					let continuationScheduled = false;
+					let noProgressDeadEnd = false;
+					let retryFits = false;
+					let hasHeadroom = false;
+
+					if (willRetry) {
+						const messages = this.#host.agent.state.messages;
+						const lastMsg = messages[messages.length - 1];
+						if (lastMsg?.role === "assistant") {
+							const lastAssistant = lastMsg as AssistantMessage;
+							const shouldDrop =
+								lastAssistant.stopReason === "error" ||
+								(reason === "incomplete" && lastAssistant.stopReason === "length");
+							if (shouldDrop) {
+								this.#host.agent.replaceMessages(messages.slice(0, -1));
+								this.#host.rebaseAfterCompaction();
+							}
+						}
+						retryFits = this.#compactionCreatedRetryFit();
+						if (!retryFits) {
+							retryFits = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
+								skipElide: args.fallbackFromShake,
+								hasProgress: () => this.#compactionCreatedRetryFit(),
+								pendingTokens: args.pendingContextTokens,
+							});
+						}
+						if (!retryFits) noProgressDeadEnd = true;
+					} else if (reason !== "idle") {
+						hasHeadroom = this.#compactionCreatedHeadroom(args.pendingContextTokens);
+						if (!hasHeadroom) {
+							hasHeadroom = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
+								skipElide: args.fallbackFromShake,
+								hasProgress: () => this.#compactionCreatedHeadroom(args.pendingContextTokens),
+								pendingTokens: args.pendingContextTokens,
+							});
+						}
+						if (!hasHeadroom) noProgressDeadEnd = true;
+					}
+
+					const deadEndWarning = noProgressDeadEnd
+						? this.#compactionDeadEndWarning("clear large tool output")
+						: undefined;
+					if (deadEndWarning) {
+						const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+						if (stampEntry) {
+							stampEntry.warning = deadEndWarning;
+							await this.#host.sessionManager.runExclusive(() => this.#host.sessionManager.rewriteEntries());
+						}
+					}
+
+					await emitAuto(
+						{
+							type: "auto_compaction_end",
+							action: "structured",
+							result: undefined,
+							aborted: false,
+							willRetry,
+						},
+						detachPostCommit,
+					);
+
+					if (retryFits) {
+						this.#host.scheduleAgentContinue({
+							source: "structured-compaction-retry",
+							delayMs: 100,
+							generation: args.generation,
+						});
+						continuationScheduled = true;
+					} else {
+						continuationScheduled = this.#host.scheduleCompactionContinuation({
+							generation: args.generation,
+							autoContinue: hasHeadroom && args.shouldAutoContinue,
+							terminalTextAnswer: args.terminalTextAnswer,
+							suppressContinuation: args.suppressContinuation,
+						});
+					}
+
+					if (deadEndWarning) {
+						this.#host.emitNotice("warning", deadEndWarning, "compaction");
+					}
+					const base = continuationScheduled ? COMPACTION_CHECK_CONTINUATION : COMPACTION_CHECK_NONE;
+					return {
+						...base,
+						historyRewritten: true,
+						...(noProgressDeadEnd ? { automaticContinuationBlocked: true } : {}),
+					};
+				} catch (error) {
+					if (error instanceof SessionPersistenceIndeterminateError) throw error;
+					// An ordinary post-commit failure (extension callback, notice,
+					// scheduling, rebuild): the committed history stands. Terminate with
+					// the rewritten flag — no fallback, auto-resume, or retry — and a
+					// warning so the pass never claims a version of history it did not
+					// commit.
+					logger.warn("Structured post-commit lifecycle failed; committed history stands", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+					try {
+						await emitAuto(
+							{
+								type: "auto_compaction_end",
+								action: "structured",
+								result: undefined,
+								aborted: autoCompactionSignal.aborted,
+								willRetry: false,
+								errorMessage: "Structured compaction committed, but its post-commit lifecycle failed.",
+							},
+							detachPostCommit,
+						);
+					} catch (emitError) {
+						logger.warn("Structured post-commit end event emit failed", {
+							error: emitError instanceof Error ? emitError.message : String(emitError),
+						});
+					}
+					return { ...COMPACTION_CHECK_NONE, historyRewritten: true, automaticContinuationBlocked: true };
+				}
+			},
+			{ signal: autoCompactionSignal },
+		);
+	}
+	/**
+	 * Manual structured commit: same serialized owner/CAS/validate/publish
+	 * semantics as the auto tail, but no lifecycle events and no follow-up
+	 * scheduling — the caller returns a normal manual result. Indeterminate
+	 * failure surfaces the persistence error (latch retained); a rejected or
+	 * stale patch throws {@link StructuredPatchRejectedError} with nothing
+	 * applied so the manual fallback can advance to the next method. The
+	 * post-commit message/provider synchronization is the caller's, AFTER it
+	 * marks the commit so no sync failure can trigger a method fallback.
+	 */
+	async #commitManualStructured(patch: StructuredCompactionPatch, signal: AbortSignal): Promise<boolean> {
+		let committed = false;
+		try {
+			committed = await this.#host.sessionManager.runExclusive(
+				() =>
+					this.#host.sessionManager.rewriteMessageEntriesAtomically(patch.rewrite, () =>
+						this.#structuredCommitValid(patch, "manual"),
+					),
+				{ signal },
+			);
+		} catch (error) {
+			if (error instanceof SessionPersistenceIndeterminateError) {
+				// Latch retained, consistency pending: keep the error's class so
+				// the existing stop path can discriminate it — no wrapping.
+				throw error;
+			}
+			throw error;
+		}
+		if (!committed) {
+			throw new StructuredPatchRejectedError();
+		}
+		return true;
+	}
+
+	/**
+	 * Deep-clone a SessionManager snapshot so in-place prune mutations can roll
+	 * back when rewriteEntries fails. captureState() is shallow by design for
+	 * switch/reload; prune mutates entry contents and needs a true restore point.
+	 */
+	#capturePruneRollbackSnapshot(): SessionManagerStateSnapshot {
+		const snapshot = this.#host.sessionManager.captureState();
+		return {
+			...snapshot,
+			header: structuredClone(snapshot.header),
+			entries: structuredClone(snapshot.entries),
+		};
+	}
+
+	async #commitPrunedHistory(
+		result: PruneResult,
+		rollback: SessionManagerStateSnapshot,
+		advisorRebaseReason: string,
+	): Promise<PruneResult | undefined> {
+		if (result.prunedCount === 0) return undefined;
 		try {
 			await this.#host.sessionManager.rewriteEntries();
 		} catch (error) {
+			// Fail closed: never leave branch/live messages half-pruned when disk
+			// rewrite rejects. Restore blanked results then the pre-mutation entry
+			// graph so live context never diverges from the history its derived
+			// state (advisor prefix, todo phases, provider sessions) was built from.
+			logger.warn("History prune rewrite failed; restoring pre-prune branch", {
+				error: String(error),
+				prunedCount: result.prunedCount,
+			});
 			result.undo();
-			throw error;
+			await this.#host.sessionManager.restoreState(rollback);
+			const restored = this.#host.buildDisplaySessionContext();
+			this.#host.agent.replaceMessages(restored.messages);
+			this.#host.resetAdvisorRuntimes();
+			this.#host.syncTodoPhasesFromBranch();
+			return undefined;
 		}
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAdvisorPrefix(advisorRebaseReason);
 		this.#host.syncTodoPhasesFromBranch();
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
+		return result;
 	}
 
 	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = this.#readBoundaryId(branchEntries);
-		const model = this.#host.model();
-		const result = pruneToolOutputs(
-			branchEntries,
-			this.#tokenizer,
-			this.#withPlanProtection({
-				...DEFAULT_PRUNE_CONFIG,
-				pruneUseless: this.#compactionSettings.dropUseless,
-				// Cache-stable boundary: never re-write the warm, already-sent prefix
-				// (deep stale/age victims) or summarized-away entries every turn.
-				keepBoundaryId,
-				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
-				cacheWarmSuffixTokens: model?.thinking?.prefixBinding === true ? 0 : PRUNE_CACHE_WARM_SUFFIX_TOKENS,
-				cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
-				convertToLlm: messages => convertToLlm(messages, model),
-			}),
-		);
-		if (result.prunedCount === 0) {
-			return undefined;
-		}
-
-		await this.#persistPrune(result, "prune-tool-outputs");
-		return result;
+		// Per-turn destructive passes enter the serialized mutation owner before
+		// their first live mutation and re-read the branch after admission: a
+		// queued operation must never apply a mutable reference captured before
+		// admission (contract §5.2.6).
+		return await this.#host.sessionManager.runExclusive(async () => {
+			// Re-check the first-omission ownership INSIDE the owner: the gate
+			// decided before queueing; permission/config may have changed while
+			// waiting, and a destructive prune must not punch through it.
+			if (this.#structuredOwnsFirstOmission()) return undefined;
+			const rollback = this.#capturePruneRollbackSnapshot();
+			const branchEntries = this.#host.sessionManager.getModelBranch();
+			const keepBoundaryId = this.#readBoundaryId(branchEntries);
+			const model = this.#host.model();
+			const result = pruneToolOutputs(
+				branchEntries,
+				this.#tokenizer,
+				this.#withPlanProtection({
+					...DEFAULT_PRUNE_CONFIG,
+					pruneUseless: this.#compactionSettings().dropUseless,
+					// Cache-stable boundary: never re-write the warm, already-sent prefix
+					// (deep stale/age victims) or summarized-away entries every turn.
+					keepBoundaryId,
+					// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
+					cacheWarmSuffixTokens: model?.thinking?.prefixBinding === true ? 0 : PRUNE_CACHE_WARM_SUFFIX_TOKENS,
+					// Recovery-tool results carry restored original content; they must
+					// never be re-elided destructively by per-turn passes.
+					protectedTools: [...DEFAULT_PRUNE_CONFIG.protectedTools, READ_OMITTED_CONTENT_TOOL],
+					cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
+					convertToLlm: messages => convertToLlm(messages, model),
+				}),
+			);
+			return await this.#commitPrunedHistory(result, rollback, "prune-tool-outputs");
+		});
 	}
 
 	/**
@@ -1108,35 +2223,40 @@ export class SessionMaintenance {
 	 * provider prompt cache.
 	 */
 	async #pruneStaleToolResults(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
-		const { supersedeReads, dropUseless } = this.#compactionSettings;
+		const { supersedeReads, dropUseless } = this.#compactionSettings();
 		if (!supersedeReads && !dropUseless) return undefined;
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = this.#readBoundaryId(branchEntries);
-		const model = this.#host.model();
-		const result = pruneSupersededToolResults(
-			branchEntries,
-			this.#tokenizer,
-			this.#withPlanProtection({
-				supersedeKey: supersedeReads ? readToolSupersedeKey : undefined,
-				supersedeComplete: isCompleteReadResult,
-				pruneUseless: dropUseless,
-				protectedTools: [...DEFAULT_PRUNE_CONFIG.protectedTools],
-				// Never re-write summarized-away entries; only flush the whole sent
-				// region once the cache is genuinely cold (idle exceeds the 1h TTL).
-				keepBoundaryId,
-				idleFlushMs: PRUNE_IDLE_FLUSH_MS,
-				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
-				suffixTokenLimit: model?.thinking?.prefixBinding === true ? 0 : undefined,
-				cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
-				convertToLlm: messages => convertToLlm(messages, model),
-			}),
-		);
-		if (result.prunedCount === 0) {
-			return undefined;
-		}
-
-		await this.#persistPrune(result, "prune-stale-tool-results");
-		return result;
+		// Serialized owner before the first live mutation; re-read after admission
+		// (contract §5.2.6). Recovery-tool results are protected from destructive
+		// re-elision like every other prune entrypoint.
+		return await this.#host.sessionManager.runExclusive(async () => {
+			// Re-check the first-omission ownership INSIDE the owner, same as the
+			// ordinary prune pass: structured may have become visible while this
+			// stale pass waited on the queue.
+			if (this.#structuredOwnsFirstOmission()) return undefined;
+			const rollback = this.#capturePruneRollbackSnapshot();
+			const branchEntries = this.#host.sessionManager.getModelBranch();
+			const keepBoundaryId = this.#readBoundaryId(branchEntries);
+			const model = this.#host.model();
+			const result = pruneSupersededToolResults(
+				branchEntries,
+				this.#tokenizer,
+				this.#withPlanProtection({
+					supersedeKey: supersedeReads ? readToolSupersedeKey : undefined,
+					supersedeComplete: isCompleteReadResult,
+					pruneUseless: dropUseless,
+					protectedTools: [...DEFAULT_PRUNE_CONFIG.protectedTools, READ_OMITTED_CONTENT_TOOL],
+					// Never re-write summarized-away entries; only flush the whole sent
+					// region once the cache is genuinely cold (idle exceeds the 1h TTL).
+					keepBoundaryId,
+					idleFlushMs: PRUNE_IDLE_FLUSH_MS,
+					// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
+					suffixTokenLimit: model?.thinking?.prefixBinding === true ? 0 : undefined,
+					cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
+					convertToLlm: messages => convertToLlm(messages, model),
+				}),
+			);
+			return await this.#commitPrunedHistory(result, rollback, "prune-stale-tool-results");
+		});
 	}
 
 	/** Drop images from the active model's history without deleting them from the transcript. */
@@ -1541,7 +2661,10 @@ export class SessionMaintenance {
 	}
 
 	#availability(): CompactionAvailabilityContext {
-		return { spotlightAvailable: this.#isSpotlightAvailable() };
+		return {
+			spotlightAvailable: this.#isSpotlightAvailable(),
+			structuredAvailable: this.#structuredRecoveryToolAvailable(),
+		};
 	}
 
 	/**
@@ -1559,7 +2682,9 @@ export class SessionMaintenance {
 		} = {},
 	): Promise<ShakeResult> {
 		const targetTokens =
-			opts.targetTokens ?? this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+			opts.targetTokens ??
+			this.#compactionSettings().spotlightTargetTokens ??
+			DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
 		return await this.shake("elide", {
 			config: { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens },
 			query,
@@ -1572,7 +2697,7 @@ export class SessionMaintenance {
 
 	/** One-shot, artifact-backed mechanical reduction for a pre-output Responses body-read timeout. */
 	async shakeForRequestBodyReadTimeout(generation: number): Promise<boolean> {
-		const settings = this.#compactionSettings;
+		const settings = this.#compactionSettings();
 		if (!settings.enabled || !resolveCompactionMethodOrder(settings.methodOrder).includes("shake")) return false;
 		const isCurrent = () => !this.#host.isDisposed() && this.#host.promptGeneration() === generation;
 		if (!isCurrent()) return false;
@@ -1759,7 +2884,7 @@ export class SessionMaintenance {
 				return finish(result);
 			}
 
-			const compactionSettings = this.#compactionSettings;
+			const compactionSettings = this.#compactionSettings();
 			// A reader that cannot replay the active model's native payload rules out the remote method; its
 			// native lanes run before a configured endpoint, so an endpoint does not make it portable.
 			const readerModel = options?.readerModel;
@@ -1787,6 +2912,11 @@ export class SessionMaintenance {
 						);
 					case "soft":
 						return true;
+					case "structured":
+						// Structured is a non-focus, preservation-first method: it never
+						// accepts focus instructions (the protocol has no place for them)
+						// and requires the recovery tool on the real tool list.
+						return !customInstructions && !options?.internalGuidance && this.#structuredRecoveryToolAvailable();
 					case "handoff":
 						return compactMode?.name === "handoff" || handoffForReader;
 					case "shake":
@@ -1886,6 +3016,96 @@ export class SessionMaintenance {
 				return finish(compactionResult);
 			}
 
+			// Structured owns its own preparation and commit: it never consumes
+			// the checkpoint engine's summary or focus instructions. Extensions
+			// that intercept compaction run first with exact veto semantics
+			// (cancel → cancelled, replacement → committed as a normal entry);
+			// an approval proceeds with the structured patch. A rejected or
+			// failed patch advances to the next configured method through the
+			// shared catch below (methodAttempted enables that fallback).
+			if (selectedMethod === "structured") {
+				methodAttempted = true;
+				const hook = await this.#structuredBeforeCompactHook(
+					this.#host.sessionManager.getBranch(),
+					customInstructions,
+					compactionSignal,
+				);
+				if (hook.kind === "cancel") throw new CompactionCancelledError();
+				if (hook.kind === "replaced") {
+					markCommitted();
+					await this.#commitCompactionEntry({
+						summary: hook.summary,
+						shortSummary: hook.shortSummary,
+						firstKeptEntryId: hook.firstKeptEntryId,
+						tokensBefore: hook.tokensBefore,
+						details: hook.details,
+						fromExtension: true,
+						preserveData: hook.preserveData,
+						method: undefined,
+						codexCompaction: undefined,
+						advisorResetReason: "compact",
+					});
+					const replacedResult: CompactionResult = {
+						summary: hook.summary,
+						firstKeptEntryId: hook.firstKeptEntryId,
+						tokensBefore: hook.tokensBefore,
+						details: hook.details,
+						preserveData: hook.preserveData,
+					};
+					setCompactionPresentation(replacedResult, { method: undefined });
+					options?.onComplete?.(replacedResult);
+					return finish(replacedResult);
+				}
+				let patch: StructuredCompactionPatch | undefined;
+				let removed = 0;
+				try {
+					patch = await this.#prepareStructuredPatch("manual", undefined, compactionSignal);
+					if (!patch) {
+						throw new Error("Structured compaction found no usable candidate (nothing recoverable to elide).");
+					}
+					if (!(await this.#commitManualStructured(patch, compactionSignal))) {
+						throw new StructuredPatchRejectedError();
+					}
+					// Commit facts stand: mark BEFORE the post-commit sync so a
+					// sync/rebuild failure can never advance to another method.
+					markCommitted();
+					removed = this.#recordStructuredRewrite(patch);
+					this.#syncAfterStructuredRewrite();
+				} catch (error) {
+					if (compactionSignal.aborted) {
+						throw new CompactionCancelledError(undefined, {
+							cause: compactionSignal.reason,
+						});
+					}
+					throw error;
+				}
+				if (compactionSignal.aborted) {
+					// Applied and synchronized, then cancelled: the commit facts
+					// stand, but the caller sees a normal cancelled outcome —
+					// never a success result.
+					throw new CompactionCancelledError(undefined, {
+						cause: compactionSignal.reason,
+					});
+				}
+				// The manual result is normal summary display data, not a
+				// checkpoint entry: firstKeptEntryId points at the first
+				// visible entry (the latest compaction boundary when one exists)
+				// and tokensBefore is the real pre-commit request total — no
+				// placeholder values.
+				const branchEntries = this.#host.sessionManager.getBranch();
+				const latestCompaction = getLatestCompactionEntry(branchEntries);
+				const displayFirstKeptEntryId = latestCompaction?.firstKeptEntryId ?? branchEntries[0]?.id ?? "";
+				const compactionResult: CompactionResult = {
+					summary: `Structured compaction: elided ${patch.rewrite.replacements.length} message${patch.rewrite.replacements.length === 1 ? "" : "s"}, freeing ~${removed.toLocaleString("en-US")} token${removed === 1 ? "" : "s"}; original content recoverable via read_omitted_content.`,
+					firstKeptEntryId: displayFirstKeptEntryId,
+					tokensBefore: this.#structuredCurrentTokens("manual"),
+					details: { kind: "structured" },
+				};
+				setCompactionPresentation(compactionResult, { method: "structured" });
+				options?.onComplete?.(compactionResult);
+				return finish(compactionResult);
+			}
+
 			if (selectedMethod === "smolscan") {
 				const pathEntries = snapshot?.entries ?? manager.getModelBranch();
 				const smolResult = await this.#executeSmolscan(
@@ -1914,7 +3134,6 @@ export class SessionMaintenance {
 				options?.onComplete?.(smolResult);
 				return finish(smolResult);
 			}
-
 			const effectiveSettings = resolveMethodSettings(compactionSettings, selectedMethod);
 			const requireProviderRemote = selectedMethod === "remote" && !effectiveSettings.remoteEndpoint;
 			const remoteReader = selectedMethod === "remote" ? options?.readerModel : undefined;
@@ -2239,6 +3458,7 @@ export class SessionMaintenance {
 				!compactionCommitted &&
 				!compactionSignal.aborted &&
 				!(error instanceof CompactionCancelledError) &&
+				!(error instanceof SessionPersistenceIndeterminateError) &&
 				fallbackMethodIndex !== -1
 			) {
 				this.#host.emitNotice(
@@ -2369,7 +3589,7 @@ export class SessionMaintenance {
 		onCommitted: () => void,
 	): Promise<CompactionResult> {
 		const entries = this.#host.sessionManager.getModelBranch();
-		const settings = this.#compactionSettings;
+		const settings = this.#compactionSettings();
 		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
 		if (!preparation)
 			throw new ManualCompactionNoOpError("Nothing to compact (session too small or already rolled over)");
@@ -2470,7 +3690,11 @@ export class SessionMaintenance {
 	): Promise<CompactionCheckResult> {
 		const model = this.#model;
 		if (!model || this.isCompacting) return COMPACTION_CHECK_NONE;
-		const settings = this.#compactionSettings;
+		const settings = this.#compactionSettings();
+		if (reason === "threshold" && !options.explicitNewContextRequest) {
+			const deadEnd = this.#thresholdFixedContextDeadEnd();
+			if (deadEnd) return deadEnd;
+		}
 		const branch = this.#host.sessionManager.getModelBranch();
 		const preparation = prepareCompaction(branch, settings, model, this.#tokenizer);
 		if (!preparation) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
@@ -2910,7 +4134,7 @@ export class SessionMaintenance {
 	 */
 	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number): void {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return;
-		const settings = this.#compactionSettings;
+		const settings = this.#compactionSettings(contextWindow);
 		if (this.#usesExperimentalContextManagement()) {
 			this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
 			return;
@@ -2933,7 +4157,9 @@ export class SessionMaintenance {
 			const growth = contextTokens - current.armed.contextTokensAtStart;
 			const refreshBudget = Math.max(settings.keepRecentTokens, lead);
 			if (
-				(growth <= refreshBudget || isRecord(current.armed.result.preserveData?.anthropicCompaction)) &&
+				(growth <= refreshBudget ||
+					(current.armed.kind === "compaction" &&
+						isRecord(current.armed.result.preserveData?.anthropicCompaction))) &&
 				this.#armedSpeculationValid(current.armed, contextTokens)
 			)
 				return;
@@ -2944,13 +4170,18 @@ export class SessionMaintenance {
 		const method = resolveSpeculationMethod(model, settings, {
 			skipRemote: this.#remoteSpeculationFailed(model),
 			spotlightAvailable: this.#isSpotlightAvailable(),
+			structuredAvailable: this.#structuredRecoveryToolAvailable(),
 		});
 		if (!method) return;
 		this.#startSpeculationRun(contextTokens, method);
 	}
 
 	/** Install and launch one background speculation run for `method`. */
-	#startSpeculationRun(contextTokens: number, method: "remote" | "handoff" | "soft", bridge = false): SpeculationRun {
+	#startSpeculationRun(
+		contextTokens: number,
+		method: "structured" | "remote" | "handoff" | "soft",
+		bridge = false,
+	): SpeculationRun {
 		const controller = new AbortController();
 		const run: SpeculationRun = {
 			method,
@@ -3003,22 +4234,25 @@ export class SessionMaintenance {
 	 */
 	#bridgeMethod(): "remote" | "handoff" | undefined {
 		if (this.#host.isDisposed() || this.#usesExperimentalContextManagement()) return undefined;
-		const settings = this.#compactionSettings;
+		const settings = this.#compactionSettings();
 		if (!settings.enabled || settings.asyncEnabled === false || settings.midTurnEnabled === false) return undefined;
 		if (this.isCompacting || this.isBackgroundCompacting) return undefined;
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return undefined;
 		const model = this.#model;
 		if (!model) return undefined;
-		const methodOrder = resolveCompactionMethodOrder(settings.methodOrder).filter(method => method !== "soft");
+		const methodOrder = resolveCompactionMethodOrder(settings.methodOrder).filter(
+			method => method !== "soft" && method !== "structured",
+		);
 		const method = resolveSpeculationMethod(
 			model,
 			{ ...settings, methodOrder },
 			{
 				skipRemote: this.#remoteSpeculationFailed(model),
 				spotlightAvailable: this.#isSpotlightAvailable(),
+				structuredAvailable: this.#structuredRecoveryToolAvailable(),
 			},
 		);
-		return method === "soft" ? undefined : method;
+		return method === "soft" || method === "structured" ? undefined : method;
 	}
 
 	/**
@@ -3029,7 +4263,7 @@ export class SessionMaintenance {
 	bridgeCompactionEstimate(promptTokens: number): CacheBridgeEstimate | undefined {
 		if (!this.#bridgeMethod()) return undefined;
 		const latest = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-		const keptTokens = latest?.tokensAfter ?? this.#compactionSettings.keepRecentTokens + BRIDGE_SUMMARY_TOKENS;
+		const keptTokens = latest?.tokensAfter ?? this.#compactionSettings().keepRecentTokens + BRIDGE_SUMMARY_TOKENS;
 		return { summaryTokens: BRIDGE_SUMMARY_TOKENS, keptTokens: Math.min(keptTokens, promptTokens) };
 	}
 
@@ -3043,7 +4277,7 @@ export class SessionMaintenance {
 		const method = this.#bridgeMethod();
 		if (!method) return Promise.resolve("failed-unaccepted");
 		let run = this.#speculation;
-		if (run && run.method !== "soft") {
+		if (run && run.method !== "soft" && run.method !== "structured") {
 			run.bridge = true;
 		} else {
 			this.cancelSpeculation();
@@ -3089,7 +4323,7 @@ export class SessionMaintenance {
 	 */
 	deferThresholdCompactionToSpeculation(contextTokens: number, contextWindow: number): boolean {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return false;
-		const settings = this.#compactionSettings;
+		const settings = this.#compactionSettings(contextWindow);
 		if (this.#usesExperimentalContextManagement()) return false;
 		if (!settings.enabled || settings.asyncEnabled === false || !hasConfiguredCompactionMethod(settings))
 			return false;
@@ -3100,6 +4334,7 @@ export class SessionMaintenance {
 		const method = resolveSpeculationMethod(model, settings, {
 			skipRemote: this.#remoteSpeculationFailed(model),
 			spotlightAvailable: this.#isSpotlightAvailable(),
+			structuredAvailable: this.#structuredRecoveryToolAvailable(),
 		});
 		if (!method) return false;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
@@ -3126,7 +4361,7 @@ export class SessionMaintenance {
 	/** Produce and arm one speculative compaction result off a branch snapshot. */
 	async #runSpeculation(
 		run: SpeculationRun,
-		method: "remote" | "handoff" | "soft",
+		method: "structured" | "remote" | "handoff" | "soft",
 		contextTokens: number,
 	): Promise<void> {
 		const clear = () => {
@@ -3137,8 +4372,6 @@ export class SessionMaintenance {
 		};
 		const model = this.#model;
 		if (!model) return clear();
-		const settings = this.#compactionSettings;
-		const effectiveSettings = resolveMethodSettings(settings, method);
 		const fullBranch = this.#host.sessionManager.getModelBranch();
 		// A bridge runs while a tool call is pending: summarize what preceded the call, which is exactly the
 		// prefix its warm cache entry holds; the call and its coming result stay in the kept tail.
@@ -3148,81 +4381,104 @@ export class SessionMaintenance {
 		const branch = pendingEntry < 0 ? fullBranch : fullBranch.slice(0, pendingEntry);
 		const snapshotLeafId = branch[branch.length - 1]?.id;
 		if (!snapshotLeafId) return clear();
-		const preparation = prepareCompaction(branch, effectiveSettings, model, this.#tokenizer);
-		if (!preparation) return clear();
 		const signal = run.controller.signal;
 		const onAttempt = (message: AssistantMessage) => {
 			if (message.usage.totalTokens > 0) run.accepted = true;
 		};
 		let armed: ArmedSpeculation;
-		if (method === "handoff") {
-			const liveMessages = this.#host.agent.state.messages;
-			const pendingMessage = run.bridge ? findPendingToolCall(liveMessages, message => message) : -1;
-			const document = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
-				model,
-				autoTriggered: true,
-				signal,
-				...(pendingMessage < 0 ? {} : { messages: liveMessages.slice(0, pendingMessage) }),
-				onAttempt,
-			});
-			if (!document) return clear();
-			const { summary, details } = handoffSummaryFromDocument(document, preparation);
+		if (method === "structured") {
+			// Structured speculation never enters the checkpoint engine: it
+			// prepares an in-place rewrite off the branch snapshot
+			// (deterministic elision plus optional per-entry summaries) against
+			// the threshold recovery-band target; the real pass commits it
+			// through the serialized owner with its own live budget recheck.
+			const patch = await this.#prepareStructuredPatch("threshold", undefined, signal);
+			if (!patch) return clear();
 			armed = {
-				result: {
-					summary,
-					shortSummary: undefined,
-					firstKeptEntryId: preparation.firstKeptEntryId,
-					tokensBefore: preparation.tokensBefore,
-					details,
-				},
-				action: "handoff",
+				kind: "structured",
+				patch,
 				method,
 				snapshotLeafId,
 				contextTokensAtStart: contextTokens,
 			};
 		} else {
-			const compactionPrep = await this.#prepareCompactionFromHooks(preparation, undefined, signal);
-			// No hookCompaction is passed above, so "fromHook" is unreachable;
-			// the guard just narrows the union.
-			if (compactionPrep.kind === "fromHook") return clear();
-			const candidates = this.#getCompactionModelCandidates(
-				this.#host.modelRegistry.getAvailable(),
-				method === "remote" && !effectiveSettings.remoteEndpoint
-					? candidate => canUseLiveProviderNativeCompaction(candidate, model, effectiveSettings)
-					: undefined,
-			);
-			if (candidates.length === 0) return clear();
-			const codexCompaction = createCodexCompactionContext({
-				trigger: "auto",
-				reason: "context_limit",
-				phase: "standalone_turn",
-			});
-			const result = await this.#compactWithFallbackModel(
-				method,
-				preparation,
-				undefined,
-				signal,
-				{
-					promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-					extraContext: compactionPrep.hookContext,
-					loadExtraContext: compactionPrep.loadMemoryContext,
-					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+			// Engine methods only — method is narrowed away from "structured"
+			// here, so resolveMethodSettings can never see it (type-enforced).
+			const settings = this.#compactionSettings();
+			const effectiveSettings = resolveMethodSettings(settings, method);
+			const preparation = prepareCompaction(branch, effectiveSettings, model, this.#tokenizer);
+			if (!preparation) return clear();
+			if (method === "handoff") {
+				const liveMessages = this.#host.agent.state.messages;
+				const pendingMessage = run.bridge ? findPendingToolCall(liveMessages, message => message) : -1;
+				const document = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
+					model,
+					autoTriggered: true,
+					signal,
+					...(pendingMessage < 0 ? {} : { messages: liveMessages.slice(0, pendingMessage) }),
+					onAttempt,
+				});
+				if (!document) return clear();
+				const { summary, details } = handoffSummaryFromDocument(document, preparation);
+				armed = {
+					kind: "compaction",
+					result: {
+						summary,
+						shortSummary: undefined,
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details,
+					},
+					action: "handoff",
+					method,
+					snapshotLeafId,
+					contextTokensAtStart: contextTokens,
+				};
+			} else {
+				const compactionPrep = await this.#prepareCompactionFromHooks(preparation, undefined, signal);
+				// No hookCompaction is passed above, so "fromHook" is unreachable;
+				// the guard just narrows the union.
+				if (compactionPrep.kind === "fromHook") return clear();
+				const candidates = this.#getCompactionModelCandidates(
+					this.#host.modelRegistry.getAvailable(),
+					method === "remote" && !effectiveSettings.remoteEndpoint
+						? candidate => canUseLiveProviderNativeCompaction(candidate, model, effectiveSettings)
+						: undefined,
+				);
+				if (candidates.length === 0) return clear();
+				const codexCompaction = createCodexCompactionContext({
+					trigger: "auto",
+					reason: "context_limit",
+					phase: "standalone_turn",
+				});
+				const result = await this.#compactWithFallbackModel(
+					method,
+					preparation,
+					undefined,
+					signal,
+					{
+						promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
+						extraContext: compactionPrep.hookContext,
+						loadExtraContext: compactionPrep.loadMemoryContext,
+						remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+						codexCompaction,
+					},
+					candidates,
+					onAttempt,
+				);
+				armed = {
+					kind: "compaction",
+					result: {
+						...result,
+						preserveData: mergeLlmCompactionPreserveData(compactionPrep.preserveData, result.preserveData),
+					},
+					action: method === "remote" ? "remote" : "context-full",
+					method,
 					codexCompaction,
-				},
-				candidates,
-				onAttempt,
-			);
-			armed = {
-				result: {
-					...result,
-					preserveData: mergeLlmCompactionPreserveData(compactionPrep.preserveData, result.preserveData),
-				},
-				action: method === "remote" ? "remote" : "context-full",
-				method,
-				codexCompaction,
-				snapshotLeafId,
-				contextTokensAtStart: contextTokens,
-			};
+					snapshotLeafId,
+					contextTokensAtStart: contextTokens,
+				};
+			}
 		}
 		if (signal.aborted || this.#speculation !== run) return;
 		run.armed = armed;
@@ -3230,7 +4486,8 @@ export class SessionMaintenance {
 		logger.debug("Speculative compaction armed", {
 			method,
 			snapshotLeafId,
-			tokensBefore: armed.result.tokensBefore,
+			kind: armed.kind,
+			...(armed.kind === "compaction" ? { tokensBefore: armed.result.tokensBefore } : {}),
 		});
 	}
 
@@ -3251,7 +4508,16 @@ export class SessionMaintenance {
 	): boolean {
 		const model = this.#model;
 		if (!model) return false;
-		const settings = this.#compactionSettings;
+		if (armed.kind === "structured") {
+			// A structured patch is committable only while the recovery tool is
+			// still on the real tool list AND the prepare-time model/budget
+			// snapshot still matches (a model switch or reconfiguration while
+			// the patch waited invalidates it). The full prefix CAS and live
+			// budget recheck run synchronously at commit.
+			const snapshot = this.#structuredPatchContext.get(armed.patch);
+			return this.#structuredRecoveryToolAvailable() && !!snapshot && this.#structuredSnapshotStillCurrent(snapshot);
+		}
+		const settings = this.#compactionSettings();
 		if (
 			armed.result.preserveData &&
 			!remotePreserveReusable(armed.result.preserveData, model, resolveMethodSettings(settings, armed.method))
@@ -3341,7 +4607,7 @@ export class SessionMaintenance {
 			run.controller.abort();
 			return undefined;
 		}
-		const settings = this.#compactionSettings;
+		const settings = this.#compactionSettings();
 		if (settings.asyncEnabled === false) return undefined;
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return undefined;
 		if (!this.#armedSpeculationValid(run.armed, triggerContextTokens, pendingContextTokens)) {
@@ -3352,6 +4618,66 @@ export class SessionMaintenance {
 			return undefined;
 		}
 		return run.armed;
+	}
+	/**
+	 * Run the `session_before_compact` extension hook for a structured pass
+	 * against the branch (read-only engine preparation; never a fabricated
+	 * checkpoint summary). Extensions that intercept compaction keep exact
+	 * veto semantics: `cancel` TERMINATES the pass (never silently diverting it
+	 * to another method), a returned replacement compaction commits via the
+	 * existing hook machinery, and an approval (or no handlers) lets the
+	 * structured pass proceed.
+	 */
+	async #structuredBeforeCompactHook(
+		pathEntries: SessionEntry[],
+		customInstructions: string | undefined,
+		signal: AbortSignal,
+	): Promise<
+		| { kind: "cancel" }
+		| {
+				kind: "replaced";
+				summary: string;
+				shortSummary: string | undefined;
+				firstKeptEntryId: string;
+				tokensBefore: number;
+				details: unknown;
+				preserveData: Record<string, unknown> | undefined;
+		  }
+		| { kind: "continue" }
+	> {
+		if (!this.#host.extensionRunner?.hasHandlers("session_before_compact")) return { kind: "continue" };
+		const model = this.#model;
+		if (!model) return { kind: "continue" };
+		const preparation = prepareCompaction(
+			pathEntries,
+			resolveMethodSettings(this.#compactionSettings(), "soft"),
+			model,
+			this.#tokenizer,
+		);
+		if (!preparation) return { kind: "continue" };
+		const result = (await this.#host.extensionRunner.emit({
+			type: "session_before_compact",
+			preparation,
+			branchEntries: pathEntries,
+			customInstructions,
+			signal,
+		})) as SessionBeforeCompactResult | undefined;
+		if (result?.cancel) return { kind: "cancel" };
+		if (result?.compaction) {
+			const prep = await this.#prepareCompactionFromHooks(preparation, result.compaction, signal);
+			if (prep.kind === "fromHook") {
+				return {
+					kind: "replaced",
+					summary: prep.summary,
+					shortSummary: prep.shortSummary,
+					firstKeptEntryId: prep.firstKeptEntryId,
+					tokensBefore: prep.tokensBefore,
+					details: prep.details,
+					preserveData: prep.preserveData,
+				};
+			}
+		}
+		return { kind: "continue" };
 	}
 
 	/**
@@ -3673,7 +4999,7 @@ export class SessionMaintenance {
 		if (!model) return undefined;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return undefined;
-		const compactionSettings = this.#compactionSettings;
+		const compactionSettings = this.#compactionSettings();
 		if (!compactionSettings.idleEnabled) return undefined;
 		if (this.#isColdCompactionSuppressed()) return undefined;
 		const decision = this.#evaluateColdResume(
@@ -3715,12 +5041,11 @@ export class SessionMaintenance {
 		if (!model) return;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
-		const compactionSettings = this.#compactionSettings;
+		const compactionSettings = this.#compactionSettings(contextWindow);
 
 		if (cold && !cold.suppressed) {
 			await this.#runColdResumePass(model, contextWindow, cold.modelSwitched, options?.followupQuery);
 		}
-
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
 		const pendingMidTurnDeadEnd = this.#midTurnDeadEndPendingPrePrompt;
 		this.#midTurnDeadEndPendingPrePrompt = undefined;
@@ -3811,7 +5136,7 @@ export class SessionMaintenance {
 			signal: AbortSignal | undefined;
 		},
 	): Promise<boolean> {
-		const settings = this.#compactionSettings;
+		const settings = this.#compactionSettings(contextWindow);
 		if (!settings.idleEnabled) return false;
 		let decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
 		// Access still unknown: the evaluation (or the preview) started a probe; a short wait lets the run use its
@@ -3913,7 +5238,7 @@ export class SessionMaintenance {
 				}));
 			if (signal?.aborted) return;
 		}
-		const compactionSettings = this.#compactionSettings;
+		const compactionSettings = this.#compactionSettings(contextWindow);
 		const experimentalNewContextRequest =
 			this.#usesExperimentalContextManagement() && this.#host.takeExperimentalContextRolloverRequest(context);
 
@@ -3947,6 +5272,7 @@ export class SessionMaintenance {
 			}
 			if (signal?.aborted) return;
 			this.#replaceActiveMessages(activeMessages);
+			await this.#host.refreshLiveGoalModeContext(activeMessages);
 			return;
 		}
 
@@ -4058,6 +5384,9 @@ export class SessionMaintenance {
 
 		if (signal?.aborted) return;
 		this.#replaceActiveMessages(activeMessages);
+		// A kept goal-mode-context can still describe an objective the user has
+		// already replaced. Refresh drops that text and emits the current one.
+		await this.#host.refreshLiveGoalModeContext(activeMessages);
 		const outcome = result.vetoedByHook
 			? "vetoed"
 			: result.automaticContinuationBlocked
@@ -4102,6 +5431,9 @@ export class SessionMaintenance {
 		skipAbortedCheck = true,
 		autoContinue = true,
 	): Promise<CompactionCheckResult> {
+		// W6: natural phase-boundary observe + consume shouldRewriteContext via
+		// existing shake("elide") owner. Flag off → no-op (pre-Batch2 path).
+		await this.applyPhaseHandoffAtMaintenanceBoundary();
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return COMPACTION_CHECK_NONE;
 		// A signed-content 400 fails the same way however short the request gets (#15377).
@@ -4173,7 +5505,7 @@ export class SessionMaintenance {
 		// already complaining about (#11482).
 		// (Named distinctly from the `compactionSettings` used further down in
 		// this function's later, unrelated threshold check.)
-		const payloadCompactionSettings = this.#compactionSettings;
+		const payloadCompactionSettings = this.#compactionSettings();
 		const payloadModel = this.#model;
 		const compactionAvailable =
 			payloadCompactionSettings.enabled &&
@@ -4211,7 +5543,14 @@ export class SessionMaintenance {
 						)
 					)
 						return false;
-					if (candidate === "shake" || candidate === "spotlight" || candidate === "smolscan") return true;
+					// Shake and structured rewrite in place; neither needs a summary cut point.
+					if (
+						candidate === "shake" ||
+						candidate === "spotlight" ||
+						candidate === "smolscan" ||
+						candidate === "structured"
+					)
+						return true;
 					const preparation = prepareCompaction(
 						payloadBranch,
 						resolveMethodSettings(payloadCompactionSettings, candidate),
@@ -4422,7 +5761,7 @@ export class SessionMaintenance {
 		// output cap. Unlike overflow, the *input* is fine, so a reachable handoff
 		// preference may run.
 		if (sameModel && !errorIsFromBeforeCompaction && assistantMessage.stopReason === "length") {
-			const incompleteCompactionSettings = this.#compactionSettings;
+			const incompleteCompactionSettings = this.#compactionSettings();
 			const incompleteContextTokens = calculateContextTokens(assistantMessage.usage);
 			// The cut output is dropped before the next request, so only the prompt
 			// counts against the configured trigger (#15870). Subtract the output from
@@ -4560,12 +5899,15 @@ export class SessionMaintenance {
 
 		// Stale-result pass runs every turn, before any threshold gating: it is
 		// cheap (bails when no candidate) and independent of the compaction
-		// setting.
-		const supersedeResult = this.#usesExperimentalContextManagement()
-			? undefined
-			: await this.#pruneStaleToolResults();
+		// setting. When `structured` owns the first omission, the per-turn pass
+		// must NOT destructively overwrite tool results before structured sees
+		// them — recovery-tool results are protected at every entrypoint.
+		const supersedeResult =
+			this.#usesExperimentalContextManagement() || this.#structuredOwnsFirstOmission()
+				? undefined
+				: await this.#pruneStaleToolResults();
 
-		const compactionSettings = this.#compactionSettings;
+		const compactionSettings = this.#compactionSettings();
 		if (
 			!compactionSettings.enabled ||
 			(!this.#usesExperimentalContextManagement() && !hasConfiguredCompactionMethod(compactionSettings))
@@ -4575,7 +5917,10 @@ export class SessionMaintenance {
 		// Case 4: Threshold - turn succeeded but context is getting large
 		// Skip if this was an error (non-overflow errors don't have usage data)
 		if (assistantMessage.stopReason === "error") return COMPACTION_CHECK_NONE;
-		const pruneResult = this.#usesExperimentalContextManagement() ? undefined : await this.#pruneToolOutputs();
+		const pruneResult =
+			this.#usesExperimentalContextManagement() || this.#structuredOwnsFirstOmission()
+				? undefined
+				: await this.#pruneToolOutputs();
 		const maintenanceTokensFreed = (supersedeResult?.tokensSaved ?? 0) + (pruneResult?.tokensSaved ?? 0);
 		// `errorIsFromBeforeCompaction` (computed above) is the general
 		// "this assistant message predates the latest compaction" predicate here,
@@ -5541,7 +6886,7 @@ export class SessionMaintenance {
 		const contextWindow = this.#model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return false;
 		const recoveryBand = Math.floor(
-			resolveThresholdTokens(contextWindow, this.#compactionSettings) * COMPACTION_RECOVERY_BAND,
+			resolveThresholdTokens(contextWindow, this.#compactionSettings(contextWindow)) * COMPACTION_RECOVERY_BAND,
 		);
 		return (
 			computeNonMessageTokens(this.#host.nonMessageTokenSource(), this.#tokenizer, this.#host.settings.revision) >
@@ -5597,7 +6942,7 @@ export class SessionMaintenance {
 	#compactionCreatedHeadroom(pendingTokens = 0): boolean {
 		const contextWindow = this.#model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
-		const compactionSettings = this.#compactionSettings;
+		const compactionSettings = this.#compactionSettings(contextWindow);
 		const usedTokens = compactionContextTokens(
 			this.#host.getContextUsage({ contextWindow })?.tokens ?? 0,
 			this.#estimateStoredContextTokens(),
@@ -5685,7 +7030,7 @@ export class SessionMaintenance {
 		if (contextWindow <= 0) return true;
 		const fitBudget = Math.max(
 			0,
-			contextWindow - resolveBudgetReserveTokens(contextWindow, this.#compactionSettings),
+			contextWindow - resolveBudgetReserveTokens(contextWindow, this.#compactionSettings(contextWindow)),
 		);
 		const messages = this.#host.messages();
 		const activeExcludedMessage = excludedMessage && messages.includes(excludedMessage) ? excludedMessage : undefined;
@@ -5811,7 +7156,7 @@ export class SessionMaintenance {
 		// a threshold-derived frame budget.
 		const frameRescue = await this.#rescueSnapcompactFrameOverflow(
 			this.#host.sessionManager.getModelBranch(),
-			resolveMethodSettings(this.#compactionSettings, "snapcompact"),
+			resolveMethodSettings(this.#compactionSettings(), "snapcompact"),
 			signal,
 			options.pendingTokens,
 		);
@@ -6713,7 +8058,7 @@ export class SessionMaintenance {
 			fallbackFromMethod?: CompactionMethod;
 		} = {},
 	): Promise<CompactionCheckResult> {
-		const compactionSettings = this.#compactionSettings;
+		const compactionSettings = this.#compactionSettings();
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
 		const explicitNewContextRequest = options.explicitNewContextRequest === true;
@@ -6773,7 +8118,9 @@ export class SessionMaintenance {
 		let method: CompactionMethod | undefined = bridgeSpec?.method;
 		for (let index = startIndex; !bridgeSpec && index < methods.length; index++) {
 			const candidate = methods[index];
-			if (
+			if (candidate === "structured") {
+				if (!this.#structuredRecoveryToolAvailable()) continue;
+			} else if (
 				!isCompactionMethodUsable(
 					candidate,
 					reason,
@@ -6828,9 +8175,9 @@ export class SessionMaintenance {
 		// only when settings/model changed since arming) never overrides it.
 		const claimedSpec =
 			bridgeSpec ?? this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
-		const armedSpec = method === "snapcompact" || method === "smolscan" ? undefined : claimedSpec;
+		const armedSpec =
+			method === "snapcompact" || method === "smolscan" || method === "shake" ? undefined : claimedSpec;
 
-		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
 		const fallbackFromShake = options.fallbackFromShake === true;
 		const inlineShake = !armedSpec && (method === "shake" || method === "spotlight") ? method : undefined;
 		const tryNextMethod = () =>
@@ -6882,16 +8229,22 @@ export class SessionMaintenance {
 			return await tryNextMethod();
 		}
 
-		const emitAuto = this.#autoCompactionEmitter(armedSpec?.method ?? method, options.idleTrigger);
-		const action: "context-full" | "handoff" | "snapcompact" | "remote" =
-			armedSpec?.action ??
-			(method === "remote"
-				? "remote"
-				: method === "snapcompact"
-					? "snapcompact"
-					: method === "handoff"
-						? "handoff"
-						: "context-full");
+		const emitAuto = this.#autoCompactionEmitter(
+			method === "structured" ? "structured" : (armedSpec?.method ?? method),
+			options.idleTrigger,
+		);
+		const action: "context-full" | "handoff" | "snapcompact" | "remote" | "structured" =
+			method === "structured"
+				? "structured"
+				: armedSpec?.kind === "compaction"
+					? armedSpec.action
+					: method === "remote"
+						? "remote"
+						: method === "snapcompact"
+							? "snapcompact"
+							: method === "handoff"
+								? "handoff"
+								: "context-full";
 		// Abort any older auto-compaction before installing this run's controller.
 		this.#autoCompactionAbortController?.abort();
 		const autoCompactionAbortController = new AbortController();
@@ -6903,40 +8256,144 @@ export class SessionMaintenance {
 			// Install the controller before announcing the pass so new input
 			// waits for the context rewrite instead of entering the live loop.
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
-			if (armedSpec) {
-				// A background speculation already produced this compaction's
-				// summary; splice it in instead of paying for a blocking
-				// summarization. tokensBefore reflects the live trigger size when
-				// known — the armed value measured the smaller prefix at compute
-				// time.
-				logger.debug("Applying armed speculative compaction", {
-					method: armedSpec.method,
-					action,
+			if (method === "structured") {
+				// A stale engine summary armed while structured leads (or replaced
+				// settings) is discarded with no rewrite.
+				if (armedSpec?.kind === "compaction") {
+					logger.debug("Discarding armed speculative compaction; pass resolves to structured", {
+						method: armedSpec.method,
+					});
+				}
+				const structuredArm = armedSpec?.kind === "structured" ? armedSpec : undefined;
+				if (structuredArm) {
+					// A background speculation already prepared this in-place
+					// rewrite; commit it without re-summarizing.
+					logger.debug("Applying armed structured speculation", {
+						method: structuredArm.method,
+						action,
+						reason,
+					});
+					const outcome = await this.#commitStructuredAutoResult({
+						patch: structuredArm.patch,
+						reason,
+						willRetry,
+						generation,
+						shouldAutoContinue,
+						terminalTextAnswer,
+						suppressContinuation,
+						fallbackFromShake,
+						idleTrigger: options.idleTrigger,
+						fallbackFromMethod: options.fallbackFromMethod,
+						detachPostCommit: options.detachPostCommit === true,
+						pendingContextTokens: options.pendingContextTokens,
+						autoCompactionSignal,
+						onCommitted: () => {
+							compactionCommitted = true;
+						},
+					});
+					if (outcome === "rejected") {
+						await emitAuto(
+							{
+								type: "auto_compaction_end",
+								action,
+								result: undefined,
+								aborted: false,
+								willRetry: false,
+								errorMessage:
+									"Armed structured patch rejected (stale or under budget); trying the next preferred compaction method.",
+							},
+							options.detachPostCommit === true,
+						);
+						return await this.runAutoCompaction(reason, willRetry, {
+							...options,
+							methodIndex: methodIndex + 1,
+							fallbackFromMethod: options.fallbackFromMethod ?? method,
+						});
+					}
+					return outcome;
+				}
+				// Extensions that intercept compaction keep exact veto semantics:
+				// the hook runs against the branch and may cancel (terminating
+				// the pass — never silently diverting it) or replace the
+				// compaction entirely.
+				const hook = await this.#structuredBeforeCompactHook(
+					this.#host.sessionManager.getBranch(),
+					undefined,
+					autoCompactionSignal,
+				);
+				if (hook.kind === "cancel") {
+					await emitAuto(
+						{
+							type: "auto_compaction_end",
+							action,
+							result: undefined,
+							aborted: true,
+							willRetry: false,
+						},
+						options.detachPostCommit === true,
+					);
+					return COMPACTION_CHECK_NONE;
+				}
+				if (hook.kind === "replaced") {
+					return await this.#commitAutoCompactionResult({
+						summary: hook.summary,
+						shortSummary: hook.shortSummary,
+						firstKeptEntryId: hook.firstKeptEntryId,
+						tokensBefore: hook.tokensBefore,
+						details: hook.details,
+						preserveData: hook.preserveData,
+						fromExtension: true,
+						codexCompaction: undefined,
+						method: undefined,
+						action: "context-full",
+						reason,
+						willRetry,
+						generation,
+						shouldAutoContinue,
+						terminalTextAnswer,
+						suppressContinuation,
+						fallbackFromShake,
+						idleTrigger: options.idleTrigger,
+						fallbackFromMethod: options.fallbackFromMethod,
+						detachPostCommit: options.detachPostCommit === true,
+						pendingContextTokens: options.pendingContextTokens,
+						autoCompactionSignal,
+						onCommitted: () => {
+							compactionCommitted = true;
+						},
+					});
+				}
+				// Real pass: prepare against the live reason budget and commit
+				// through the serialized owner. A stale/under-budget patch and an
+				// empty candidate set both advance to the next configured method
+				// with no history change.
+				const patch = await this.#prepareStructuredPatch(
 					reason,
-				});
-				const liveTriggerBefore =
-					options.triggerContextTokens !== undefined
-						? Math.max(0, options.triggerContextTokens - (options.pendingContextTokens ?? 0))
-						: undefined;
-				const branchBefore = this.#projectCurrentBranchContextTokens();
-				return await this.#commitAutoCompactionResult({
-					summary: armedSpec.result.summary,
-					shortSummary: armedSpec.result.shortSummary,
-					firstKeptEntryId: armedSpec.result.firstKeptEntryId,
-					tokensBefore: Math.max(armedSpec.result.tokensBefore, liveTriggerBefore ?? 0, branchBefore),
-					details: armedSpec.result.details,
-					preserveData: armedSpec.result.preserveData,
-					fromExtension: false,
-					codexCompaction: armedSpec.codexCompaction,
-					method: armedSpec.method,
-					providerReplayThroughEntryId:
-						armedSpec.result.providerReplayThroughEntryId ??
-						(armedSpec.result.preserveData?.openaiRemoteCompaction ||
-						(armedSpec.result.preserveData?.anthropicCompaction &&
-							this.#host.sessionManager.getBranch().at(-1)?.id !== armedSpec.snapshotLeafId)
-							? armedSpec.snapshotLeafId
-							: undefined),
-					action,
+					options.triggerContextTokens,
+					autoCompactionSignal,
+				);
+				if (!patch) {
+					await emitAuto(
+						{
+							type: "auto_compaction_end",
+							action,
+							result: undefined,
+							aborted: false,
+							willRetry: false,
+							skipped: true,
+							errorMessage:
+								"Structured compaction found no usable candidate; trying the next preferred compaction method.",
+						},
+						options.detachPostCommit === true,
+					);
+					return await this.runAutoCompaction(reason, willRetry, {
+						...options,
+						methodIndex: methodIndex + 1,
+						fallbackFromMethod: options.fallbackFromMethod ?? method,
+					});
+				}
+				const commitOutcome = await this.#commitStructuredAutoResult({
+					patch,
 					reason,
 					willRetry,
 					generation,
@@ -6953,7 +8410,91 @@ export class SessionMaintenance {
 						compactionCommitted = true;
 					},
 				});
+				if (commitOutcome === "rejected") {
+					await emitAuto(
+						{
+							type: "auto_compaction_end",
+							action,
+							result: undefined,
+							aborted: false,
+							willRetry: false,
+							errorMessage:
+								"Structured patch rejected (stale or under budget); trying the next preferred compaction method.",
+						},
+						options.detachPostCommit === true,
+					);
+					return await this.runAutoCompaction(reason, willRetry, {
+						...options,
+						methodIndex: methodIndex + 1,
+						fallbackFromMethod: options.fallbackFromMethod ?? method,
+					});
+				}
+				return commitOutcome;
 			}
+			if (action === "structured") throw new Error("Structured compaction cannot use the checkpoint commit path");
+			if (armedSpec) {
+				// A background speculation already produced this compaction's
+				// summary; splice it in instead of paying for a blocking
+				// summarization. tokensBefore reflects the live trigger size when
+				// known — the armed value measured the smaller prefix at compute
+				// time. A structured arm resolved here is stale (a non-structured
+				// method now leads); discard it and continue with the selected
+				// method's own machinery.
+				if (armedSpec.kind === "structured") {
+					logger.debug("Discarding stale armed structured patch; pass resolves to a non-structured method", {
+						method,
+					});
+				} else {
+					logger.debug("Applying armed speculative compaction", {
+						method: armedSpec.method,
+						action,
+						reason,
+					});
+					const liveTriggerBefore =
+						options.triggerContextTokens !== undefined
+							? Math.max(0, options.triggerContextTokens - (options.pendingContextTokens ?? 0))
+							: undefined;
+					const branchBefore = this.#projectCurrentBranchContextTokens();
+					return await this.#commitAutoCompactionResult({
+						summary: armedSpec.result.summary,
+						shortSummary: armedSpec.result.shortSummary,
+						firstKeptEntryId: armedSpec.result.firstKeptEntryId,
+						tokensBefore: Math.max(armedSpec.result.tokensBefore, liveTriggerBefore ?? 0, branchBefore),
+						details: armedSpec.result.details,
+						preserveData: armedSpec.result.preserveData,
+						fromExtension: false,
+						codexCompaction: armedSpec.codexCompaction,
+						method: armedSpec.method,
+						providerReplayThroughEntryId:
+							armedSpec.result.providerReplayThroughEntryId ??
+							(armedSpec.result.preserveData?.openaiRemoteCompaction ||
+							(armedSpec.result.preserveData?.anthropicCompaction &&
+								this.#host.sessionManager.getBranch().at(-1)?.id !== armedSpec.snapshotLeafId)
+								? armedSpec.snapshotLeafId
+								: undefined),
+						action,
+						reason,
+						willRetry,
+						generation,
+						shouldAutoContinue,
+						terminalTextAnswer,
+						suppressContinuation,
+						fallbackFromShake,
+						idleTrigger: options.idleTrigger,
+						fallbackFromMethod: options.fallbackFromMethod,
+						detachPostCommit: options.detachPostCommit === true,
+						pendingContextTokens: options.pendingContextTokens,
+						autoCompactionSignal,
+						onCommitted: () => {
+							compactionCommitted = true;
+						},
+					});
+				}
+			}
+			// Structured never reaches the checkpoint engine; method is narrowed
+			// to an engine method here, so resolveMethodSettings can never see
+			// "structured" (type-enforced by EngineCompactionMethod).
+			const effectiveSettings = resolveMethodSettings(compactionSettings, method);
 
 			if (!this.#model) {
 				await emitAuto(
@@ -7077,7 +8618,9 @@ export class SessionMaintenance {
 						const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 						if (stampEntry) {
 							stampEntry.warning = deadEndWarning;
-							await this.#host.sessionManager.rewriteEntries();
+							// The stamp mutates a live entry and publishes; serialize it
+							// behind any pending publish/repair like every rewrite.
+							await this.#host.sessionManager.runExclusive(() => this.#host.sessionManager.rewriteEntries());
 						}
 					}
 					// A successful frame rescue rewrote history and activated a new
@@ -7776,6 +9319,14 @@ export class SessionMaintenance {
 				);
 				return COMPACTION_CHECK_NONE;
 			}
+			if (error instanceof SessionPersistenceIndeterminateError) {
+				// Latch retained and consistency pending: propagate the
+				// indeterminate persistence error to the existing stop path.
+				// Never emit a success/fallback end event and never advance to
+				// another method — only existing recovery may restore
+				// consistency before new attempts.
+				throw error;
+			}
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
 			const contextErrorMessage =
 				reason === "overflow"
@@ -7988,11 +9539,13 @@ export class SessionMaintenance {
 			// stays explained even after the notice row scrolls away. Stamp
 			// the branch's LATEST compaction entry — a frame rescue may have
 			// superseded `savedCompactionEntry` with a rebuilt one, and the
-			// collapsed transcript badges only the active entry.
+			// collapsed transcript badges only the active entry. The stamp
+			// mutates a live entry and publishes; serialize it behind any
+			// pending publish/repair like every rewrite.
 			const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch()) ?? savedCompactionEntry;
 			if (stampEntry) {
 				stampEntry.warning = deadEndWarning;
-				await this.#host.sessionManager.rewriteEntries();
+				await this.#host.sessionManager.runExclusive(() => this.#host.sessionManager.rewriteEntries());
 			}
 		}
 
@@ -8072,7 +9625,7 @@ export class SessionMaintenance {
 			purpose: "compaction:smolscan",
 			usageOnly: true,
 		});
-		const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+		const targetTokens = this.#compactionSettings().spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
 		return await runSmolscanCompaction({
 			entries: branchEntries,
 			tokenizer: this.#tokenizer,
@@ -8207,7 +9760,8 @@ export class SessionMaintenance {
 		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
-			const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+			const targetTokens =
+				this.#compactionSettings().spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
 			const shakeConfig =
 				action === "spotlight"
 					? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
@@ -8268,7 +9822,7 @@ export class SessionMaintenance {
 			// without that pre-shake savings, shake can advance to the next preference
 			// even though the post-prune history is already inside the recovery band.
 			const contextWindow = this.#model?.contextWindow ?? 0;
-			const compactionSettings = this.#compactionSettings;
+			const compactionSettings = this.#compactionSettings(contextWindow);
 			let stillOverThreshold = false;
 			if (contextWindow > 0) {
 				if (typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)) {

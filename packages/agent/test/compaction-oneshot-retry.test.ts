@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { compact, generateSummary, type SummaryOptions } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { checkpointSummary } from "./helpers";
 import {
 	HISTORY_TEXT,
 	makePreparation,
@@ -34,7 +35,7 @@ async function summarizeAfterBlip(options: SummaryOptions) {
 		undefined,
 		{
 			...options,
-			completeImpl: async () => (++calls === 1 ? overloaded() : textReply("recovered summary")),
+			completeImpl: async () => (++calls === 1 ? overloaded() : textReply(recoveredSummary)),
 		},
 	);
 	const outcome = await attempt.catch((error: unknown) => error);
@@ -45,6 +46,9 @@ afterEach(() => {
 	vi.useRealTimers();
 	vi.restoreAllMocks();
 });
+
+/** A valid local summary carrying the sentinel this test asserts on. */
+const recoveredSummary = checkpointSummary({ "## Progress": "recovered summary" });
 
 describe("SummaryOptions.oneshotRetry", () => {
 	it("retries a transient failure by default, so manual /compact survives a blip", async () => {
@@ -77,7 +81,9 @@ describe("SummaryOptions.oneshotRetry", () => {
 						: "short";
 				started[kind]++;
 				if (kind === "prefix" && Date.now() - startedAt < 12_000) return overloaded();
-				return textReply(`${kind} summary`);
+				return textReply(
+					kind === "short" ? "short summary" : checkpointSummary({ "## Progress": `${kind} summary` }),
+				);
 			},
 		}).catch((error: unknown) => error as Error);
 

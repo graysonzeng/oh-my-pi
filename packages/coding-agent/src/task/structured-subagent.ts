@@ -7,7 +7,9 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
+import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { splitThinkingSuffix } from "../config/model-selector";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -40,6 +42,7 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { journalCompletion } from "../session/model-usage-journal";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
 import { isSessionIrcEnabled } from "../irc/messaging";
@@ -78,7 +81,18 @@ import type {
 	StructuredSubagentSchemaSource,
 } from "./task-details";
 import type { WorkPoolYieldItem } from "./workpool-yield";
+import {
+	resolveClassMaxRuntimeMs,
+	resolveSubagentPerformanceClass,
+	type SubagentPerformanceClass,
+} from "./review-performance";
 import { parseIsolationBackend } from "./worktree";
+import {
+	classifyChildResultForParentIntegrate,
+	type ChildDeliveryEvidenceV1,
+	type ParentIntegrateDecision,
+} from "./child-delivery-evidence";
+import type { WorkflowBudgetGuard } from "../workflow/budget-ledger";
 
 import {
 	cfgIsolationBackend,
@@ -91,6 +105,7 @@ import {
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskIsolationMerge,
+	cfgTaskMaxRuntimeMs,
 	cfgTaskPerCallModel,
 	ovnfsCommand,
 	perCallModelEnabled,
@@ -159,8 +174,10 @@ export interface StructuredSubagentRequest {
 	 * assistant message is its result.
 	 */
 	structured?: boolean;
-	/** Per-spawn thinking effort mapped onto the resolved model's supported range; overrides the agent's default selector. */
-	effort?: TaskEffort;
+	/** Explicit thinking selector for the child session; overrides the agent's default when set. */
+	thinkingLevel?: ConfiguredThinkingLevel;
+	/** Per-spawn thinking effort mapped onto the resolved model's supported range; wins over {@link thinkingLevel}. */
+	effort?: TaskEffort | string;
 	/** Caller's description of how open-ended the work is; steers the child's `auto` thinking classification. */
 	solutionSpace?: string;
 	identity?: StructuredSubagentIdentity;
@@ -195,11 +212,24 @@ export interface StructuredSubagentRequest {
 	/** Workpool items accepted by the child yield tool during this turn. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
 	signal?: AbortSignal;
+	onResponse?: SimpleStreamOptions["onResponse"];
+	onPayload?: SimpleStreamOptions["onPayload"];
+	/** Preserve the workflow's exact selected identity; no executor fallback or prewalk. */
+	strictModelIdentity?: boolean;
+	budgetGuard?: WorkflowBudgetGuard;
+	providerChargeKeys?: string[];
+	/** Devflow plan/code review requests `shadowReview: "code"`. */
+	shadowReview?: "code" | "off";
 	onProgress?: (progress: AgentProgress) => void;
 	/** See {@link ExecutorOptions.onToolResult}. */
 	onToolResult?: (result: SubagentToolResult) => void;
 	/** See {@link ExecutorOptions.onWakeJob}. */
 	onWakeJob?: (update: WakeJobUpdate) => void;
+	/**
+	 * When set, subagent tools are restricted to this allowlist (workflow scoped write/read policies).
+	 * Implies restrictToolNames for the executor session.
+	 */
+	allowedTools?: readonly string[];
 }
 
 /** A normalized preflight result, reusable by tests and adapters. */
@@ -240,6 +270,8 @@ export interface EffectiveSubagentPolicy {
 	effort?: TaskEffort;
 	/** The agent's level comes from the user's `^model:level` tag, which neither an `effort` hint nor the parent's effort lowers. */
 	userTaggedEffort?: boolean;
+	performanceClass: SubagentPerformanceClass;
+	effectiveMaxRuntimeMs: number;
 }
 
 /** Settled child execution plus data needed by the frontends' own rendering. */
@@ -250,6 +282,13 @@ export interface StructuredSubagentResult {
 	changesApplied: boolean | null;
 	artifactsDir: string;
 	temporaryArtifacts: boolean;
+	/** Machine-readable child→parent delivery packet when the child yielded one. */
+	deliveryEvidence?: ChildDeliveryEvidenceV1;
+	/**
+	 * Parent integrate classification over {@link deliveryEvidence}.
+	 * Always set after a settled run. Missing packets fail closed.
+	 */
+	parentIntegrateDecision: ParentIntegrateDecision;
 }
 
 /** Machine-readable failure category so adapters can retain their native errors. */
@@ -399,15 +438,19 @@ export function invalidModelSelectorReason(
 	return undefined;
 }
 
-/** Gate, validate and approve a per-call `model`; returns the grants the running child stays held to. */
+/**
+ * Gate, validate and approve a per-call `model`. Returns the grants the running
+ * child stays held to, or `undefined` when the selector only restates the primary
+ * `task.agentModelOverrides` entry so that override's full fallback chain stays.
+ */
 function preflightPerCallModel(
 	request: StructuredSubagentRequest,
 	selector: unknown,
 	agent: AgentDefinition,
-	hasModelOverride: boolean,
+	configuredModelOverride: string | string[] | undefined,
 	userTaggedEffort: boolean,
 	parentModelPattern: string | undefined,
-): PerCallModelGrants {
+): PerCallModelGrants | undefined {
 	const { settings, modelRegistry } = request.session;
 	const fail = (message: string): never => {
 		throw new StructuredSubagentError("preflight", message);
@@ -415,7 +458,27 @@ function preflightPerCallModel(
 	if (request.model !== undefined) fail("A call cannot supply both a host model and a per-call model.");
 	const disabled = perCallModelDisabledReason(settings, request.invocationKind);
 	if (disabled) fail(disabled);
-	if (hasModelOverride) {
+	if (configuredModelOverride !== undefined) {
+		const primaryOverride = (
+			Array.isArray(configuredModelOverride) ? configuredModelOverride : configuredModelOverride.split(",")
+		)
+			.map(part => part.trim())
+			.find(Boolean);
+		if (typeof selector === "string" && primaryOverride) {
+			const selectorProblem = invalidModelSelectorReason(selector, "The call", {
+				settings,
+				invocationKind: request.invocationKind,
+			});
+			if (!selectorProblem) {
+				const sel = splitThinkingSuffix(selector.trim());
+				const ov = splitThinkingSuffix(primaryOverride);
+				const sameBase = sel.base.toLowerCase() === ov.base.toLowerCase();
+				const effortOk =
+					sel.level === undefined ||
+					(ov.level !== undefined && sel.level.toLowerCase() === ov.level.toLowerCase());
+				if (sameBase && effortOk) return undefined;
+			}
+		}
 		fail(
 			`Per-call model conflicts with task.agentModelOverrides for agent "${agent.name}". Omit model to use the configured override.`,
 		);
@@ -533,7 +596,16 @@ export async function resolveEffectiveSubagentPolicy(
 			`Agent "${agentName}" is disabled in settings. Enable it via /agents, or use a different agent type.${enabled.length > 0 ? ` Available: ${enabled.join(", ")}` : ""}`,
 		);
 	}
-	const effectiveAgent = planMode ? createPlanModeAgent(agent) : agent;
+	let effectiveAgent = planMode ? createPlanModeAgent(agent) : agent;
+	// Workflow (and other adapters) may supply an explicit tool allowlist.
+	if (!planMode && request.allowedTools && request.allowedTools.length > 0) {
+		effectiveAgent = {
+			...effectiveAgent,
+			tools: [...request.allowedTools],
+			// Prevent recursive unrestricted fan-out under scoped write policies.
+			spawns: undefined,
+		};
+	}
 	// An agent declaring `structured: true` keeps its result contract when the caller opts out (`task.structured` off).
 	const schema = resolveSchema(
 		request,
@@ -585,21 +657,23 @@ export async function resolveEffectiveSubagentPolicy(
 					request,
 					perCallSelector,
 					agent,
-					Object.hasOwn(agentModelOverrides, agentName),
+					Object.hasOwn(agentModelOverrides, agentName) ? agentModelOverrides[agentName] : undefined,
 					userTaggedEffort,
 					// A multi-upstream or otherwise richer parent route cannot grant a simpler selector.
 					parentActiveModel
 						? parentModelGrantPattern(parentActiveModel)
 						: request.session.getActiveModelString?.(),
 				);
-	const parentActiveModelPattern = perCallModelGrants ? undefined : request.session.getActiveModelString?.();
+	const strictModel = request.strictModelIdentity === true;
+	const parentActiveModelPattern =
+		perCallModelGrants || strictModel ? undefined : request.session.getActiveModelString?.();
 	const modelResolution = {
 		requestModel: request.model,
-		settingsOverride: agentModelOverrides[agentName],
-		agentModel: effectiveAgent.model,
+		settingsOverride: strictModel ? undefined : agentModelOverrides[agentName],
+		agentModel: strictModel ? undefined : effectiveAgent.model,
 		settings: request.session.settings,
 		activeModelPattern: parentActiveModelPattern,
-		fallbackModelPattern: request.session.getModelString?.(),
+		fallbackModelPattern: strictModel ? undefined : request.session.getModelString?.(),
 	};
 	// Role identity and patterns come from one call so they cannot be derived
 	// from different sources: the expansion below discards the alias, and the
@@ -607,7 +681,12 @@ export async function resolveEffectiveSubagentPolicy(
 	// model is already one exact selector and stays literal, never a role alias.
 	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
 		? { patterns: [(perCallSelector as string).trim()], role: undefined }
-		: resolveAgentModelSelection(modelResolution);
+		: strictModel
+			? {
+					patterns: resolveConfiguredModelPatterns(request.model, request.session.settings),
+					role: undefined,
+				}
+			: resolveAgentModelSelection(modelResolution);
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
 	if (isIsolated && !isolationEnabled) {
@@ -615,6 +694,22 @@ export async function resolveEffectiveSubagentPolicy(
 			"preflight",
 			"Subagent isolated execution requires task.isolation.enabled; it is currently false.",
 		);
+	}
+	const performanceClass = resolveSubagentPerformanceClass({
+		agentName,
+		agentShadowReview: effectiveAgent.shadowReview,
+		spawnShadowReview: request.shadowReview,
+	});
+	const freshConfiguredMaxRuntimeMs = cfgTaskMaxRuntimeMs.get(request.session.settings);
+	let effectiveMaxRuntimeMs: number;
+	if (request.maxRuntimeMs !== undefined) {
+		effectiveMaxRuntimeMs = request.maxRuntimeMs;
+	} else if (request.invocationKind === "eval") {
+		effectiveMaxRuntimeMs = freshConfiguredMaxRuntimeMs;
+	} else if (freshConfiguredMaxRuntimeMs === 0) {
+		effectiveMaxRuntimeMs = 0;
+	} else {
+		effectiveMaxRuntimeMs = Math.min(freshConfiguredMaxRuntimeMs, resolveClassMaxRuntimeMs(performanceClass));
 	}
 	return {
 		discovery,
@@ -642,8 +737,10 @@ export async function resolveEffectiveSubagentPolicy(
 		enableIrc:
 			!planMode &&
 			(request.enableIrc ?? (request.session.enableIrc !== false && isSessionIrcEnabled(request.session))),
-		effort: userTaggedEffort ? undefined : request.effort,
+		effort: userTaggedEffort ? undefined : (request.effort as TaskEffort | undefined),
 		userTaggedEffort,
+		performanceClass,
+		effectiveMaxRuntimeMs,
 	};
 }
 
@@ -680,7 +777,7 @@ async function applySpawnHook(
 	if (spawnResult?.block) {
 		throw new StructuredSubagentError("preflight", spawnResult.reason ?? "Subagent spawn blocked by extension.");
 	}
-	if (spawnResult?.model === undefined) return policy;
+	if (spawnResult?.model === undefined || request.strictModelIdentity) return policy;
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
 	if (replacement.length === 0) return policy;
 	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
@@ -840,7 +937,7 @@ function buildExecutorOptions(
 			policy.perCallModelGrants === undefined &&
 			policy.modelOverride?.length === 1 &&
 			policy.modelOverride[0] === policy.taggedModel,
-		thinkingLevel: policy.effectiveAgent.thinkingLevel,
+		thinkingLevel: request.thinkingLevel ?? policy.effectiveAgent.thinkingLevel,
 		parentThinkingLevel: policy.userTaggedEffort ? undefined : session.getThinkingLevel?.(),
 		effort: policy.effort,
 		solutionSpace: request.solutionSpace?.trim() || undefined,
@@ -858,7 +955,7 @@ function buildExecutorOptions(
 		artifactsDir: lease.artifactsDir,
 		enableLsp: policy.enableLsp,
 		enableIrc: policy.enableIrc,
-		maxRuntimeMs: request.maxRuntimeMs,
+		maxRuntimeMs: policy.effectiveMaxRuntimeMs,
 		restrictToolNames,
 		// The opt-in belongs to a restricted parent; plan mode restricting an
 		// unrestricted parent's child does not admit extension tools.
@@ -870,6 +967,11 @@ function buildExecutorOptions(
 		onProgress: request.onProgress,
 		onToolResult: request.onToolResult,
 		onWakeJob: request.onWakeJob,
+		onResponse: request.onResponse,
+		onPayload: request.onPayload,
+		strictModelIdentity: request.strictModelIdentity,
+		budgetGuard: request.budgetGuard,
+		providerChargeKeys: request.providerChargeKeys,
 		authStorage: session.authStorage,
 		modelRegistry: session.modelRegistry,
 		settings: session.settings,
@@ -1198,6 +1300,22 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		}
 
 		completedSuccessfully = result.exitCode === 0 && !result.error && !result.aborted;
+		const deliveryEvidence = result.deliveryEvidence;
+		const packetDecision = classifyChildResultForParentIntegrate({
+			deliveryEvidence: deliveryEvidence ?? null,
+		});
+		// Packet-only at settle: never advertise integrate as decision-of-record
+		// without freshness/contract inputs (stale/codeVersion/requiredAcceptance).
+		const parentIntegrateDecision =
+			packetDecision.action === "integrate"
+				? {
+						classification: "stale_context" as const,
+						action: "reread_then_decide" as const,
+						reasons: ["packet_only_freshness_unchecked", ...packetDecision.reasons],
+						usedAuthorSelfAssessment: false as const,
+					}
+				: packetDecision;
+		result.parentIntegrateDecision = parentIntegrateDecision;
 		return {
 			result,
 			policy,
@@ -1205,6 +1323,8 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			changesApplied,
 			artifactsDir: lease.artifactsDir,
 			temporaryArtifacts: lease.temporary,
+			parentIntegrateDecision,
+			...(deliveryEvidence ? { deliveryEvidence } : {}),
 		};
 	} catch (error) {
 		if (error instanceof StructuredSubagentError) throw error;

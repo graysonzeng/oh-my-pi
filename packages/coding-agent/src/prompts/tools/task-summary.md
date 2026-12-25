@@ -1,5 +1,11 @@
-<task-result id="{{id}}" agent="{{agentName}}" status="{{status}}"{% if model %} model="{{model}}"{% endif %}{% if fallback %} fallback="true"{% endif %} duration="{{duration}}">
-{% if truncated %}{% if meta %}<meta lines="{{meta.lineCount}}" size="{{meta.charSize}}" />{% endif %}{% endif %}
+<task-result id="{{id}}" agent="{{agentName}}" status="{{status}}"{% if model %} model="{{model}}"{% endif %}{% if fallback %} fallback="true"{% endif %}{% if completionKind %} completionKind="{{completionKind}}"{% endif %} duration="{{duration}}">
+{% if truncated and meta %}<meta lines="{{meta.lineCount}}" size="{{meta.charSize}}" />{% endif %}
+<verification status="{{verificationStatus}}" parent-accepted="false" user-accepted="unknown"{% if integrateClassification %} classification="{{integrateClassification}}" action="{{integrateAction}}"{% endif %}>
+Process completion is not verification or acceptance. Use the current workspace-bound evidence before integrating.
+{% if parentOwnsVerification %}The parent owns the remaining checks. Run only missing or stale checks after integration; do not return the child to repeat parent-owned verification.{% endif %}
+{% if integrateReasons %}Reasons: {{integrateReasons}}
+{% endif %}{% for check in pendingChecks %}- {{check.id}}: {{check.reason}}
+{% endfor %}</verification>
 {% if abortReason %}
 <abort-reason>{{abortReason}}{% if resumable %} — the agent is still live with its full context; message it via `write agent://{{id}}` to resume instead of redoing the work.{% endif %}</abort-reason>
 {% endif %}

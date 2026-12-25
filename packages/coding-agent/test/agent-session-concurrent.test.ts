@@ -469,6 +469,95 @@ describe("AgentSession concurrent prompt guard", () => {
 		expect(s.isStreaming).toBe(false);
 	});
 
+	it("bounds explicit ordinary obligation continuations before settling blocked", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+			streamFn: mock.stream,
+			convertToLlm,
+		});
+		const sessionManager = SessionManager.inMemory();
+		const settings = Settings.isolated();
+		const authStorage = await AuthStorage.create(path.join(tempDir, "obligation-auth.db"));
+		try {
+			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "obligation-models.yml"));
+			authStorage.keys.setRuntime("anthropic", "test-key");
+			session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
+			session.registerOrdinaryTaskObligation({
+				id: "publish-artifact",
+				source: "extension",
+				status: "open",
+				label: "Publish the required artifact",
+			});
+
+			await session.prompt("Complete the work");
+			await session.waitForIdle();
+
+			expect(mock.calls).toHaveLength(4);
+			expect(
+				mock.calls[1]?.context.messages.some(message =>
+					typeof message.content === "string"
+						? message.content.includes("Publish the required artifact")
+						: message.content.some(
+								block => block.type === "text" && block.text.includes("Publish the required artifact"),
+							),
+				),
+			).toBe(true);
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("uses non-empty session_stop reason when additional context is empty", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const mock = createMockModel({
+			handler: () => ({ content: ["Done"] }),
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+			streamFn: mock.stream,
+			convertToLlm,
+		});
+		let stopCount = 0;
+		const extensionRunner = {
+			emit: vi.fn().mockResolvedValue(undefined),
+			emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
+			hasHandlers: vi.fn((eventType: string) => eventType === "session_stop"),
+			emitSessionStop: vi.fn(() => {
+				stopCount++;
+				if (stopCount === 1) {
+					return Promise.resolve({
+						continue: true,
+						additionalContext: "",
+						reason: "Continue from fallback reason.",
+					});
+				}
+				return Promise.resolve(undefined);
+			}),
+		} as unknown as ExtensionRunner;
+		const sessionManager = SessionManager.inMemory();
+		const settings = Settings.isolated();
+		const modelRegistry = sharedModelRegistry;
+		session = new AgentSession({ agent, sessionManager, settings, modelRegistry, extensionRunner });
+
+		await session.prompt("First message");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(2);
+		expect(
+			mock.calls[1]?.context.messages.some(message =>
+				typeof message.content === "string"
+					? message.content.includes("Continue from fallback reason.")
+					: message.content.some(
+							content => content.type === "text" && content.text.includes("Continue from fallback reason."),
+						),
+			),
+		).toBe(true);
+	});
+
 	it("does not emit session_stop when abort starts before the settle pass", async () => {
 		const extensionRunner = fakeRunner("session_stop");
 		const s = start({ agent: mockAgent(doneModel()), extensionRunner });

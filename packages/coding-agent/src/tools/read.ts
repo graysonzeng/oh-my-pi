@@ -1,4 +1,4 @@
-import { isReadableUrlPath, type ReadToolDetails } from "./details/read";
+import { isReadableUrlPath, type ReadToolDetails as BaseReadToolDetails } from "./details/read";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { notebookToEditableText } from "@oh-my-pi/pi-natives";
@@ -41,6 +41,7 @@ import {
 } from "../internal-urls";
 import { elicitHandler } from "../mcp/elicitation";
 import { isMarkdownPath } from "../utils/lang-from-path";
+import { resolveWorkflowCatalogToolDocs } from "./workflow-alias-wrap";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import readSourcesDoc from "../prompts/tools/read-sources.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
@@ -172,6 +173,7 @@ import { AudioError, type AudioMetadata, formatAudioDetails, prepareAudioContent
 import { audioMimeForPath, isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
 import {
+	composeReadPaginationArgs,
 	isMultiRange,
 	isRawSelector,
 	type ParsedSelector,
@@ -992,7 +994,15 @@ function isMediaQuestionTarget(readPath: string): boolean {
 const MAX_IMAGE_SIZE = MAX_IMAGE_INPUT_BYTES;
 
 const readSchema = type({
-	path: type("string").describe("Local path, internal URI, or URL; selectors inline."),
+	path: type("string").describe(
+		"Local path, internal URI, or URL; page via inline selectors (preferred: path:301 or path:raw:301-).",
+	),
+	"offset?": type("number.integer>=0").describe(
+		"Optional 1-indexed start line. 0 is treated as omitted. Composed onto path when no range selector is present; prefer embedding :N in path.",
+	),
+	"limit?": type("number.integer>=0").describe(
+		"Optional line count. 0 is treated as omitted. Composed onto path when no range selector is present; prefer embedding :N+K in path.",
+	),
 });
 
 /** Range and display arguments other harnesses' read tools take, translated into inline `path` selectors. */
@@ -1314,6 +1324,16 @@ function mergeParsedSelector(
 }
 
 export type ReadToolInput = typeof readSchema.infer;
+
+export { resolveWorkflowCatalogToolDocs };
+
+export interface ReadToolDetails extends BaseReadToolDetails {
+	branchOrWorktreeScope?: string;
+	providerViewIdentity?: string;
+	contentOrRevisionIdentity?: string;
+	canonicalSource?: string;
+	outputMode?: "raw" | "converted" | "decoded" | "summary" | "unknown";
+}
 
 type ReadParams = ReadToolInput;
 
@@ -2367,9 +2387,45 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		onUpdate?: AgentToolUpdateCallback<ReadToolDetails>,
 		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<ReadToolDetails>> {
+		const rawParams = params as Record<string, unknown>;
+		const hasAltRangeArg = [
+			"start_line",
+			"startLine",
+			"from",
+			"end_line",
+			"endLine",
+			"to",
+			"view_range",
+			"line_range",
+			"range",
+			"lines",
+		].some(key => rawParams[key] !== undefined);
+		const canCompose =
+			/^(?:local|artifact):\/\//i.test(params.path) &&
+			!hasAltRangeArg &&
+			(params.offset === undefined || (typeof params.offset === "number" && params.offset >= 0)) &&
+			(params.limit === undefined || (typeof params.limit === "number" && params.limit >= 0));
+		const composed = canCompose
+			? composeReadPaginationArgs({
+					path: params.path,
+					offset: params.offset,
+					limit: params.limit,
+				})
+			: { path: params.path };
+		const dropZeroSentinels =
+			!hasAltRangeArg &&
+			((params.offset === 0 && (params.limit === undefined || params.limit === 0)) ||
+				(params.limit === 0 && params.offset === undefined));
+		const normalizedRawParams = dropZeroSentinels
+			? {
+					...rawParams,
+					...(params.offset === 0 ? { offset: undefined } : {}),
+					...(params.limit === 0 ? { limit: undefined } : {}),
+				}
+			: rawParams;
 		const effectivePath = translateReadRangeArguments(
-			params as Record<string, unknown>,
-			params.path,
+			canCompose ? { ...normalizedRawParams, offset: undefined, limit: undefined } : normalizedRawParams,
+			composed.path,
 			this.session.cwd,
 		);
 		const effectiveParams: ReadParams = effectivePath === params.path ? params : { ...params, path: effectivePath };

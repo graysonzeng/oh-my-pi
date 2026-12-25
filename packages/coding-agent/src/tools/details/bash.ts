@@ -4,6 +4,7 @@ import { type ShellTrace } from "@oh-my-pi/pi-wire";
 import type { SpotlightDetails } from "./spotlight";
 import type { PublishedShellJob } from "../../exec/shell-job-controller";
 import { type ToolCommandRenderDispatch } from "./tool-commands";
+import type { HostTerminalSeal } from "../../task/host-terminal-check";
 
 /**
  * Reports the effective timeout for a newly backgrounded call (`undefined` when disabled),
@@ -81,6 +82,8 @@ export interface BashToolDetails {
 		jobId: string;
 		type: "bash";
 	};
+	/** Host-minted verification receipt. Absent unless this process sealed the command. */
+	hostSeal?: HostTerminalSeal;
 }
 
 function formatWallTimeSeconds(wallTimeMs: number): string {

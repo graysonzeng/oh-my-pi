@@ -163,7 +163,11 @@ describe("context snapshot prompt sources", () => {
 		`${left} in System Prompt: the system prompt changed after it was built (e.g. by an extension hook or SDK callback).`;
 
 	it.each([
-		{ name: "bundled prompt", customPrompt: undefined, skill: "- fixture: Use <T> & {{literal}} without expansion" },
+		{
+			name: "bundled prompt",
+			customPrompt: undefined,
+			skill: "- `skill://fixture`: Use <T> & {{literal}} without expansion",
+		},
 		{
 			name: "literal custom prompt",
 			customPrompt: "Literal custom policy.",
@@ -227,7 +231,7 @@ describe("context snapshot prompt sources", () => {
 		expect(changed.notices).toEqual([changedNotice("1 skill stays")]);
 		expect(entryTexts(changed, "skills")).toEqual([]);
 		expect(entryTexts(changed, "instruction-files")).toHaveLength(1);
-		expect(entryTexts(changed, "system-prompt")[0]).toContain("- fixture: Use <T>");
+		expect(entryTexts(changed, "system-prompt")[0]).toContain("- `skill://fixture`: Use <T>");
 
 		const moved = buildSessionContextView(
 			sessionWith({ prompt: [project!, policy!], sources: built.sources, skills }),

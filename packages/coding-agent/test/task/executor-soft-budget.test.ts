@@ -64,6 +64,7 @@ function scoutSession(onPrompt: (fake: FakeSession, index: number) => unknown, o
 		setIrcWakeTurnObserver: (next: WakeObserver | undefined) => {
 			observer = next;
 		},
+		hasPendingAsyncWork: () => false,
 		trackIrcReply: () => {},
 		deliverIrcMessage: async (msg: IrcMessage) => {
 			const finish = observer?.([ircRecord(msg.from, msg.body, msg.id, msg.ts)]);

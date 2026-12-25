@@ -305,11 +305,12 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 		case "toolResult": {
 			const toolResult = message as ToolResultMessage;
 			if (toolResult.collapsedAt !== undefined) return undefined;
-			return {
-				...toolResult,
-				content: getPrunedToolResultContent(toolResult),
-				attribution: toolResult.attribution ?? "agent",
-			};
+			// Recovery originals belong to session storage, never to a provider
+			// context (including custom provider adapters and side requests).
+			const { omittedOriginal: _omittedOriginal, ...converted } = toolResult;
+			converted.content = getPrunedToolResultContent(toolResult);
+			converted.attribution = toolResult.attribution ?? "agent";
+			return converted;
 		}
 		default:
 			return undefined;

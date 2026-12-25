@@ -28,7 +28,7 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
-import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
 	getSupportedEfforts,
 	mapEffortToAnthropicAdaptiveEffort,
@@ -38,6 +38,12 @@ import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil }
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
+import {
+	buildCredentialRouteKey,
+	credentialRouteAuthScope,
+	isConfigCredentialRouteUnavailable,
+	sharedCredentialRouteUnavailableRegistry,
+} from "../latency/credential-route-unavailable";
 
 import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
@@ -46,10 +52,12 @@ import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with 
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
 import preciseModeContinueTemplate from "../prompts/system/precise-mode-continue.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
+import thinkingLoopRedirectTemplate from "../prompts/system/thinking-loop-redirect.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import {
 	AUTO_THINKING,
 	clampThinkingLevelToCeiling,
+	concreteThinkingLevel,
 	modelSupportsEffortCeiling,
 	resolveThinkingLevelForModel,
 } from "../thinking/levels";
@@ -119,6 +127,7 @@ import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-
 
 import {
 	cfgFeaturesUnexpectedStopDetection,
+	cfgModelLoopGuardEnabled,
 	cfgRetry,
 	cfgRetryEnabled,
 	cfgRetryModelFallback,
@@ -126,7 +135,17 @@ import {
 	cfgRetryUsageReservePct,
 	cfgRetryUsageReservePolicy,
 } from "./settings";
+import {
+	clearEditFailureEscalation,
+	editPathFromToolArgs,
+	type EditFailureEscalationResult,
+	markEditFailureEscalated as markEditFailurePathEscalated,
+	normalizeEditFailurePath,
+	noteEditFailureEscalation,
+} from "./edit-failure-escalation";
+import { formatModelRoleAlias } from "../config/model-roles";
 
+const THINKING_LOOP_REDIRECT_TYPE = "thinking-loop-redirect";
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
 // Gateway-routed judges can take ~12s (observed: bifrost judge YES at 12.2s
 // while the client aborted at 4s, dropping the verdict and skipping the nudge).
@@ -141,6 +160,7 @@ const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 /** Bounds best-effort usage-limit bookkeeping so a stalled report or sibling probe cannot hold the terminal agent_end event. */
 const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
 const NON_WHITESPACE_RE = /\S/;
+const CODEX_WEBSOCKET_ABNORMAL_CLOSE_RE = /^Codex websocket transport error: websocket closed \(1006\)$/i;
 const USAGE_PREFLIGHT_BLOCKED_PREFIX = "Usage preflight blocked:";
 const STREAM_STALL_ERROR_RE = /stream stall/i;
 const HTTP2_STREAM_RESET_ERROR_RE =
@@ -311,6 +331,41 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 	return start;
 }
 
+/**
+ * Codex 1006 recovery is safe only when the persisted tail is exactly one
+ * unexecuted assistant-stop result for each uniquely identified tool call.
+ * The exact tail shape rejects real, unknown, missing, or duplicate results.
+ */
+function hasExactAssistantStopErrorResults(
+	messages: readonly AgentMessage[],
+	assistantIndex: number,
+	toolCallIds: readonly string[],
+): boolean {
+	if (toolCallIds.length === 0 || messages.length - assistantIndex - 1 !== toolCallIds.length) return false;
+
+	const expectedIds = new Set<string>();
+	for (const toolCallId of toolCallIds) {
+		if (expectedIds.has(toolCallId)) return false;
+		expectedIds.add(toolCallId);
+	}
+
+	const seenIds = new Set<string>();
+	for (let index = assistantIndex + 1; index < messages.length; index++) {
+		const result = messages[index];
+		if (
+			!isSyntheticToolResultMessage(result) ||
+			result.details?.source !== "assistant_stop_error" ||
+			result.details?.executed !== false
+		) {
+			return false;
+		}
+		if (!expectedIds.has(result.toolCallId) || seenIds.has(result.toolCallId)) return false;
+		seenIds.add(result.toolCallId);
+	}
+
+	return seenIds.size === expectedIds.size;
+}
+
 /** Result shape shared with automatic maintenance recovery. */
 export interface RecoveryCompactionResult {
 	continuationScheduled: boolean;
@@ -415,7 +470,7 @@ export interface TurnRecoveryHost {
 	): Promise<RecoveryCompactionResult>;
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
 	/** Run a persisted leaf move, carrying the bash state and the live model preset to where the branch continues. */
-	withBranchTransition<T>(operation: () => T): T;
+	withBranchTransition<T>(operation: () => T | Promise<T>): Promise<T>;
 	preciseModeEnabled?(): boolean;
 	agentKind?(): "main" | "sub";
 	hasQueuedMessages?(): boolean;
@@ -1390,7 +1445,7 @@ export class TurnRecovery {
 
 		if (this.#acceptTerminalEmptyStopForPrompt && assistantMessage.stopReason === "stop") {
 			this.#acceptTerminalEmptyStopForPrompt = false;
-			this.#discardAcceptedTerminalEmptyStop(assistantMessage);
+			await this.#discardAcceptedTerminalEmptyStop(assistantMessage);
 			this.#emptyStopRetryCount = 0;
 			return undefined;
 		}
@@ -1427,6 +1482,27 @@ export class TurnRecovery {
 				provider: assistantMessage.provider,
 				outputTokens,
 			});
+			const retrySettings = this.#host.settings.getGroup("retry");
+			const currentModel = this.#host.model();
+			const currentSelector = currentModel
+				? formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel())
+				: undefined;
+			let switchedModel = false;
+			if (retrySettings.enabled && retrySettings.modelFallback && currentSelector) {
+				this.noteRetryFallbackCooldown(currentSelector, undefined, finalError);
+				switchedModel = await this.#tryRetryModelFallback(currentSelector, assistantMessage);
+			}
+			if (switchedModel) {
+				this.#clearPendingRetryErrors();
+				this.#retryAttempt = 0;
+				this.#emptyStopRetryCount = 0;
+				await this.#dropAssistantTurnDurably(assistantMessage);
+				this.#host.scheduleAgentContinue({
+					source: "empty-stop-fallback",
+					generation: this.#host.promptGeneration(),
+				});
+				return "continue";
+			}
 			await this.#host.emitSessionEvent({
 				type: "auto_retry_end",
 				success: false,
@@ -1798,7 +1874,7 @@ export class TurnRecovery {
 	 */
 	async #dropPersistedAssistantTurn(assistantMessage: AssistantMessage): Promise<string | undefined> {
 		await this.#host.waitForSessionMessagePersistence(assistantMessage);
-		return this.discardAssistantTurn(assistantMessage);
+		return await this.discardAssistantTurn(assistantMessage);
 	}
 
 	/**
@@ -1859,7 +1935,7 @@ export class TurnRecovery {
 		this.#host.agent.appendMessage(assistantMessage);
 	}
 
-	#discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): void {
+	async #discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): Promise<void> {
 		const branch = this.#host.sessionManager.getBranchView();
 		const branchIndex = branch.findLastIndex(
 			entry =>
@@ -1881,7 +1957,7 @@ export class TurnRecovery {
 		}
 
 		if (!branchEntry) return;
-		this.#cutBranchBefore(branch, prunePrompt ? branchIndex - 1 : branchIndex);
+		await this.#cutBranchBefore(branch, prunePrompt ? branchIndex - 1 : branchIndex);
 		this.#host.sessionManager.appendCustomEntry("accepted-terminal-empty-stop");
 	}
 
@@ -1890,7 +1966,7 @@ export class TurnRecovery {
 	 * branch, then re-append the rows kept out of context that trailed it: they belong to the transcript,
 	 * not to the discarded turn, and active context keeps them too.
 	 */
-	#cutBranchBefore(branch: readonly SessionEntry[], cutIndex: number): void {
+	async #cutBranchBefore(branch: readonly SessionEntry[], cutIndex: number): Promise<void> {
 		const parentId = branch[cutIndex]!.parentId;
 		const kept = branch
 			.slice(cutIndex + 1)
@@ -1898,11 +1974,11 @@ export class TurnRecovery {
 				(entry): entry is CustomMessageEntry =>
 					entry.type === "custom_message" && entry.excludeFromContext === true,
 			);
-		this.#host.withBranchTransition(() => {
+		await this.#host.withBranchTransition(async () => {
 			if (parentId === null) {
-				this.#host.sessionManager.resetLeaf();
+				await this.#host.sessionManager.resetLeaf();
 			} else {
-				this.#host.sessionManager.branch(parentId);
+				await this.#host.sessionManager.branch(parentId);
 			}
 		});
 		for (const entry of kept) {
@@ -1925,7 +2001,7 @@ export class TurnRecovery {
 	 * the Gemini header-runaway interrupt, which must not replay a partial,
 	 * loop-fueling thinking block.
 	 */
-	discardAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
+	async discardAssistantTurn(assistantMessage: AssistantMessage): Promise<string | undefined> {
 		this.removeAssistantMessageFromActiveContext(assistantMessage);
 
 		const branch = this.#host.sessionManager.getBranchView();
@@ -1933,7 +2009,7 @@ export class TurnRecovery {
 		if (!branchEntry) {
 			return undefined;
 		}
-		this.#cutBranchBefore(branch, branch.indexOf(branchEntry));
+		await this.#cutBranchBefore(branch, branch.indexOf(branchEntry));
 		return branchEntry.id;
 	}
 
@@ -2120,6 +2196,7 @@ export class TurnRecovery {
 	}
 
 	/**
+/**
 	 * True when every emitted tool call provably never executed and no other
 	 * replay-unsafe output exists. The caller restricts this exception to
 	 * classifier refusals, malformed-function responses, and retriable
@@ -2147,9 +2224,6 @@ export class TurnRecovery {
 		}
 		if (emittedToolCallIds.size === 0) return false;
 
-		// The errored assistant message is NOT the tail of state: the agent loop
-		// appends the synthetic results after it before the turn ends, so locate it
-		// by walking backwards exactly as `classifyResolvedInterruptedToolTurn` does.
 		const messages = this.#host.agent.state.messages;
 		const assistantIndex = this.#assistantIndex(messages, message);
 		if (assistantIndex < 0) return false;
@@ -2158,8 +2232,6 @@ export class TurnRecovery {
 		for (let i = assistantIndex + 1; i < messages.length; i++) {
 			const candidate = messages[i];
 			if (candidate.role !== "toolResult" || !emittedToolCallIds.has(candidate.toolCallId)) continue;
-			// Every result for an emitted call is inspected, not just the first: a
-			// real result anywhere in the tail means the tool ran.
 			if (!isSyntheticToolResultMessage(candidate) || candidate.details?.executed !== false) return false;
 			unexecutedToolCallIds.add(candidate.toolCallId);
 		}
@@ -2167,13 +2239,20 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Classify a reasonless abort, idle stream stall, HTTP/2 stream reset, or
-	 * premature stream close whose emitted tool calls all have results. The failed
+	 * Classify an interrupted tool turn whose emitted calls all have resolved results.
+	 * Reasonless aborts and stream stalls preserve their existing reconciliation;
+	 * Codex 1006 recovery additionally requires an exact tail of synthetic,
+	 * unexecuted provider-error results before continuation is allowed.
+	 *
+	 * Classify a reasonless abort, idle stream stall, HTTP/2 stream reset,
+	 * unexpected socket close, or premature stream close whose emitted tool calls all have results. The failed
 	 * assistant/tool-result pair stays in context so continuation cannot replay
 	 * completed side effects; synthetic results tell the next turn that an
 	 * unexecuted call must be reissued.
 	 */
-	classifyResolvedInterruptedToolTurn(message: AssistantMessage): "reasonless-abort" | "stream-stall" | undefined {
+	classifyResolvedInterruptedToolTurn(
+		message: AssistantMessage,
+	): "reasonless-abort" | "stream-stall" | "codex-websocket-1006" | undefined {
 		const id = this.#classifyRetryMessage(message);
 		const genericAbort =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage);
@@ -2183,7 +2262,20 @@ export class TurnRecovery {
 			!this.#host.isDisposed() &&
 			!this.#host.streamingEditAbortTriggered() &&
 			((message.stopReason === "aborted" && AIError.is(id, AIError.Flag.Abort)) || genericAbort);
-		if (!reasonlessAbort && !this.#isMidStreamTransportFailure(message, id)) return undefined;
+		const errorMessage = message.errorMessage ?? "";
+		const midStream = this.#isMidStreamTransportFailure(message, id);
+		const socketClosed =
+			message.stopReason === "error" &&
+			isUnexpectedSocketCloseMessage(errorMessage) &&
+			AIError.retriable(id) &&
+			!this.#host.abortInProgress() &&
+			!this.#host.isDisposed() &&
+			!this.#host.streamingEditAbortTriggered();
+		const codexWebsocketAbnormalClose =
+			message.stopReason === "error" &&
+			CODEX_WEBSOCKET_ABNORMAL_CLOSE_RE.test(errorMessage) &&
+			AIError.retriable(id);
+		if (!reasonlessAbort && !midStream && !socketClosed && !codexWebsocketAbnormalClose) return undefined;
 		if (reasonlessAbort && genericAbort) message.errorId = AIError.create(AIError.Flag.Abort);
 
 		// Idle stall and HTTP/2 RST both close the Cursor Connect stream:
@@ -2202,6 +2294,11 @@ export class TurnRecovery {
 		const messages = this.#host.agent.state.messages;
 		const assistantIndex = this.#assistantIndex(messages, message);
 		if (assistantIndex < 0) return undefined;
+		if (codexWebsocketAbnormalClose) {
+			return hasExactAssistantStopErrorResults(messages, assistantIndex, resolvedToolCallIds)
+				? "codex-websocket-1006"
+				: undefined;
+		}
 
 		const unresolvedToolCallIds = new Set(resolvedToolCallIds);
 		for (let i = assistantIndex + 1; i < messages.length; i++) {
@@ -2276,6 +2373,9 @@ export class TurnRecovery {
 		return (
 			(message.provider === "openrouter" &&
 				/server_error:\s*stream closed with reason:\s*error/i.test(errorMessage)) ||
+			(message.model === "grok-4.6" &&
+				message.api === "openai-completions" &&
+				/OpenAI completions stream closed before a finish_reason was received/i.test(errorMessage)) ||
 			(message.provider === "github-copilot" &&
 				message.model === "grok-4.6" &&
 				message.api === "openai-responses" &&
@@ -2330,6 +2430,88 @@ export class TurnRecovery {
 	}
 	#getRetryFallbackChains(): RetryFallbackChains {
 		return getRetryFallbackChains(this.#host.settings);
+	}
+
+	/**
+	 * Track a real `edit` tool outcome. On the second failure for the same path,
+	 * returns a re-read advisory and signals that the host should escalate to the
+	 * top model via {@link escalateEditFailuresToTopModel}. Escalation stays
+	 * re-triggerable until {@link markEditFailureEscalated} after a successful apply.
+	 */
+	noteEditToolOutcome(
+		session: object,
+		args: {
+			toolName: string;
+			isError: boolean;
+			toolArgs: unknown;
+			/** Paths the edit tool reports for the payload (hashline/patch carry them inside `input`). */
+			targetPaths?: readonly string[];
+			/** When false, advisory omits the "Escalating…" clause (e.g. modelFallback off). */
+			escalateAvailable?: boolean;
+		},
+	): EditFailureEscalationResult | undefined {
+		if (args.toolName !== "edit") return undefined;
+		const cwd = this.#host.sessionManager.getCwd();
+		const targetPath = args.targetPaths?.find(candidate => candidate.trim());
+		const filePath = targetPath
+			? normalizeEditFailurePath(targetPath, cwd)
+			: editPathFromToolArgs(args.toolArgs, cwd);
+		if (!filePath) return undefined;
+		if (!args.isError) {
+			clearEditFailureEscalation(session, filePath, cwd);
+			return undefined;
+		}
+		return noteEditFailureEscalation(session, filePath, {
+			cwd,
+			escalateAvailable: args.escalateAvailable,
+		});
+	}
+
+	/** Record that edit-failure top-model escalation succeeded for `path`. */
+	markEditFailureEscalated(session: object, filePath: string): void {
+		markEditFailurePathEscalated(session, filePath, this.#host.sessionManager.getCwd());
+	}
+
+	/**
+	 * Swap onto `@slow` (then `@default`) after repeated edit failures on one file.
+	 * Uses the existing retry-fallback applicator; no-op when already on that model,
+	 * when `retry.modelFallback` is false, or when neither role resolves.
+	 */
+	async escalateEditFailuresToTopModel(options?: { signal?: AbortSignal; reason?: string }): Promise<boolean> {
+		if (!cfgRetryModelFallback.get(this.#host.settings)) return false;
+		const currentModel = this.#host.model();
+		if (!currentModel) return false;
+		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
+		for (const role of ["slow", "default"] as const) {
+			const resolved = resolveModelOverride(
+				[formatModelRoleAlias(role)],
+				this.#host.modelRegistry,
+				this.#host.settings,
+			);
+			const candidate = resolved.model;
+			if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
+			if (!this.#host.modelRegistry.hasConfiguredAuth(candidate)) continue;
+			const selector = parseRetryFallbackSelector(formatModelStringWithRouting(candidate), this.#host.modelRegistry);
+			if (!selector) continue;
+			if (resolved.thinkingLevel !== undefined) {
+				selector.thinkingLevel = concreteThinkingLevel(resolved.thinkingLevel) ?? selector.thinkingLevel;
+			}
+			try {
+				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
+					pinFallback: true,
+					signal: options?.signal,
+					cause: { trigger: "agent-loop", reason: options?.reason ?? "edit-failure-escalation" },
+				});
+				if (applied) return true;
+			} catch (error) {
+				logger.debug("Edit-failure top-model escalation skipped a candidate", {
+					role,
+					error: String(error),
+				});
+			}
+			if (options?.signal?.aborted) return false;
+		}
+		return false;
 	}
 
 	/**
@@ -2890,6 +3072,9 @@ export class TurnRecovery {
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
+				// Skip routes already known config-unavailable (same dead credential /
+				// missing model). Preserves healthy cross-provider fallbacks.
+				if (!this.#isHealthyCredentialRouteCandidate(selector)) continue;
 				// A candidate that would leave the request exactly as it is — same
 				// routed model, same effective thinking level — is not a switch, and
 				// must never be applied: `findRetryFallbackCandidates` excludes the
@@ -3051,8 +3236,9 @@ export class TurnRecovery {
 	 * model switch cannot fix or must not replay: cancellations (abort-flavored
 	 * errors are not model faults), context overflow the live context actually
 	 * exhibits (compaction's job), classifier refusals (chain consult is handled
-	 * on the retryable path with `pinFallback`), and turns that already emitted
-	 * replay-unsafe output.
+	 * on the retryable path with `pinFallback`), turns that already emitted
+	 * replay-unsafe output, and config credential/route failures whose remaining
+	 * chain candidates share a known-unavailable route (history supplement S0).
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
@@ -3078,8 +3264,10 @@ export class TurnRecovery {
 		}
 		if (this.#hasReplayUnsafeOutput(message)) return false;
 		const currentSelector = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
-		return this.retryFallbackChainKeys(currentSelector).some(
-			role => this.findRetryFallbackCandidates(role, currentSelector).length > 0,
+		return this.retryFallbackChainKeys(currentSelector).some(role =>
+			this.findRetryFallbackCandidates(role, currentSelector).some(candidate =>
+				this.#isHealthyCredentialRouteCandidate(candidate),
+			),
 		);
 	}
 
@@ -3100,6 +3288,86 @@ export class TurnRecovery {
 		};
 		if (!AIError.isContextOverflow(textEvidence)) return false;
 		return this.#host.contextFitsModel(model, message);
+	}
+
+	/**
+	 * Record a config-unavailable failure for the active model route (process-local)
+	 * so sibling fallback candidates sharing the dead credential are skipped.
+	 * Cooldown/transport/unknown do not write the registry. Model-policy denials
+	 * stay on the denied model — they are not a revoked provider credential.
+	 * Missing auth identity does not write a shared mark.
+	 */
+	noteConfigCredentialRouteFailure(message: AssistantMessage): void {
+		const model = this.#host.model();
+		if (!model || message.stopReason !== "error") return;
+		const input = {
+			errorMessage: message.errorMessage,
+			errorStatus: message.errorStatus,
+			errorId: message.errorId,
+		};
+		if (!isConfigCredentialRouteUnavailable(input)) return;
+		const scope = this.#credentialRouteScope(model.provider, model);
+		if (!scope) return;
+		const registry = sharedCredentialRouteUnavailableRegistry();
+		const providerScoped =
+			AIError.is(this.#classifyRetryMessage(message), AIError.Flag.AuthFailed) &&
+			!AIError.isGitHubCopilotPolicyDenial(model.provider, message.errorStatus, message.errorMessage) &&
+			!AIError.isClinePassSurfaceGateMessage(message.errorMessage) &&
+			message.errorStatus !== 403;
+		registry.noteFailure(
+			buildCredentialRouteKey({
+				provider: model.provider,
+				modelId: model.id,
+				providerScoped,
+				authScope: scope,
+			}),
+			input,
+		);
+	}
+
+	/** Clear known-unavailable marks for the active model after a successful turn. */
+	clearConfigCredentialRouteFailure(): void {
+		const model = this.#host.model();
+		if (!model) return;
+		const scope = this.#credentialRouteScope(model.provider, model);
+		if (!scope) return;
+		const registry = sharedCredentialRouteUnavailableRegistry();
+		registry.clear(buildCredentialRouteKey({ provider: model.provider, modelId: model.id, authScope: scope }));
+		registry.clear(buildCredentialRouteKey({ provider: model.provider, providerScoped: true, authScope: scope }));
+	}
+
+	/** False when the candidate's provider/model route is already known config-unavailable. */
+	#isHealthyCredentialRouteCandidate(candidate: RetryFallbackSelector): boolean {
+		const registry = sharedCredentialRouteUnavailableRegistry();
+		const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
+		const model = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
+		const provider = model?.provider ?? candidate.provider;
+		const modelId = model?.id ?? candidate.id;
+		const scope = this.#credentialRouteScope(provider, model);
+		// Unknown identity must not inherit another owner's negative mark.
+		if (!scope) return true;
+		if (registry.isUnavailable(buildCredentialRouteKey({ provider, providerScoped: true, authScope: scope }))) {
+			return false;
+		}
+		if (registry.isUnavailable(buildCredentialRouteKey({ provider, modelId, authScope: scope }))) {
+			return false;
+		}
+		return true;
+	}
+
+	#credentialRouteScope(
+		provider: string,
+		model: { baseUrl?: string; accountAccess?: Model["accountAccess"] } | undefined,
+	): string | undefined {
+		const authStorage = this.#host.modelRegistry.authStorage;
+		return credentialRouteAuthScope({
+			authStorage,
+			owner: authStorage,
+			sessionId: this.#host.sessionId(),
+			provider,
+			baseUrl: model?.baseUrl,
+			accountIds: model?.accountAccess ? Object.keys(model.accountAccess) : undefined,
+		});
 	}
 
 	/**
@@ -3287,11 +3555,13 @@ export class TurnRecovery {
 		// (every rotation sets switchedCredential and skips it), so without
 		// this last resort a provider-wide usage cap never fails over to the
 		// configured chain.
-		const maxRetries = this.#isBoundedThinkingStreamClose(message)
-			? Math.min(retrySettings.maxRetries, 1)
-			: retrySettings.maxRetries;
-		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
+		const thinkingLoop = AIError.is(id, AIError.Flag.ThinkingLoop);
+		const maxRetries =
+			this.#isBoundedThinkingStreamClose(message) || (message.model === "grok-4.6" && thinkingLoop)
+				? Math.min(retrySettings.maxRetries, 1)
+				: retrySettings.maxRetries;
+		const errorMessage = message.errorMessage || "Unknown error";
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
@@ -3324,9 +3594,10 @@ export class TurnRecovery {
 		let staleUsageLimit = oldProviderLimitFor(this.#host.model());
 		if (staleUsageLimit) recordedUsageLimitOutcome = undefined;
 		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
-		let delayMs = staleOpenAIResponsesReplayError
-			? 0
-			: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
+		let delayMs =
+			staleOpenAIResponsesReplayError || AIError.isPermanentBillingFailureText(errorMessage)
+				? 0
+				: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
 		// Transient rate/concurrency caps stay on the same credential, but must
 		// honor their reason-specific windows. The default exponential base
 		// (≈500ms, capped at 8s) otherwise re-hits the cap and burns the retry
@@ -3529,7 +3800,6 @@ export class TurnRecovery {
 		// turn to another family based on chain contents, not model health (issue
 		// #8760). Keep it on the same model; the retry budget still bounds a
 		// genuinely stuck stream.
-		const thinkingLoop = AIError.is(id, AIError.Flag.ThinkingLoop);
 		// A Codex steering rejection answers our own `response.steer`, not the
 		// model's health, and the provider already stopped steering the session:
 		// replay on the same model while same-model retries remain. Once the
@@ -3804,13 +4074,17 @@ export class TurnRecovery {
 				this.#genericAbortStreak = 0;
 			}
 		}
+		// Permanent billing failures may rotate credentials or use a configured
+		// fallback above, but cannot recover by sleeping and replaying the same route.
+		const permanentBillingFailure = AIError.isPermanentBillingFailureText(errorMessage);
 		if (
-			(classifierRefusal || accountPolicyDenial) &&
+			(permanentBillingFailure ||
+				((classifierRefusal || accountPolicyDenial) &&
+					!stripDemotedReasoning &&
+					!resampleMidStreamRefusal &&
+					!firstRequestEffort)) &&
 			!switchedCredential &&
-			!switchedModel &&
-			!stripDemotedReasoning &&
-			!resampleMidStreamRefusal &&
-			!firstRequestEffort
+			!switchedModel
 		) {
 			if (poolUnavailableReason || reasoningRefusal) message.errorMessage = terminalError;
 			// A prior attempt in this saga already announced `auto_retry_start`
@@ -3820,9 +4094,13 @@ export class TurnRecovery {
 			// `auto_retry_end` so subscribers tracking retry-outstanding state
 			// (e.g. suppressing a duplicate error toast) don't stay latched on
 			// an announcement that never resolves.
-			if (this.#retryAttempt > 1) {
+			if (this.#retryAttempt > 1 || AIError.isPermanentBillingFailureText(errorMessage)) {
 				await this.#closeRetrySaga(
-					{ success: false, attempt: this.#retryAttempt - 1, finalError: withFitSkipped(terminalError) },
+					{
+						success: false,
+						attempt: Math.max(1, this.#retryAttempt - 1),
+						finalError: withFitSkipped(terminalError),
+					},
 					{ terminalTurn: message },
 				);
 			}
@@ -3894,6 +4172,10 @@ export class TurnRecovery {
 			this.removeAssistantMessageFromActiveContext(message, "auto-retry");
 		}
 
+		// A thinking/response loop retried into identical context loops again. Inject a
+		// hidden redirect so the retried turn sees a directive to break the repeated
+		// pattern instead of re-sampling the same stalled reasoning.
+		this.#maybeInjectThinkingLoopRedirect(id);
 		this.#maybeInjectMalformedFunctionCallRedirect(id, maxRetries, preserveFailedTurn, switchedModel);
 
 		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
@@ -4028,6 +4310,26 @@ export class TurnRecovery {
 				finalError: `Retry continuation failed locally: ${localError}. Original error: ${message.errorMessage ?? "Unknown error"}`,
 			},
 			{ terminalTurn: message },
+		);
+	}
+
+	#maybeInjectThinkingLoopRedirect(id: number): void {
+		if (!AIError.is(id, AIError.Flag.ThinkingLoop)) return;
+		if (cfgModelLoopGuardEnabled.get(this.#host.settings) !== true) return;
+		this.#host.agent.appendMessage({
+			role: "custom",
+			customType: THINKING_LOOP_REDIRECT_TYPE,
+			content: thinkingLoopRedirectTemplate,
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+		this.#host.sessionManager.appendCustomMessageEntry(
+			THINKING_LOOP_REDIRECT_TYPE,
+			thinkingLoopRedirectTemplate,
+			false,
+			undefined,
+			"agent",
 		);
 	}
 
@@ -4277,8 +4579,8 @@ export class TurnRecovery {
 		const branch = this.#host.sessionManager.getBranchView();
 		const anchorEntry = this.#assistantBranchEntry(branch, anchor);
 		if (anchorEntry) {
-			this.#host.withBranchTransition(() => {
-				this.#host.sessionManager.branch(anchorEntry.id);
+			await this.#host.withBranchTransition(async () => {
+				await this.#host.sessionManager.branch(anchorEntry.id);
 			});
 		}
 		this.#host.agent.replaceMessages(messages.slice(0, replayStart));

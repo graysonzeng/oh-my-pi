@@ -24,12 +24,16 @@ import type {
 	AssistantMessageEvent,
 	CodexCompactionRequestContext,
 	Context,
+	FetchImpl,
 	Model,
+	ProviderResponseMetadata,
+	ProviderSessionState,
 	Tool,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
@@ -198,112 +202,815 @@ function answerToolCall(context: Context, reply: AssistantMessage, text = "file 
 	return { ...context, messages: [...context.messages, reply, toolResult(call.id, call.name, text)] };
 }
 describe("openai-codex streaming", () => {
-	it("notifies response observers of SSE metadata before reading the body", async () => {
-		const model = createSseTestModel();
-		const order: string[] = [];
-		const onResponse = vi.fn(async () => {
-			await Promise.resolve();
-			order.push("observer");
-		});
-		const body = new ReadableStream<Uint8Array>(
-			{
-				pull(controller) {
-					order.push("body");
-					controller.enqueue(new TextEncoder().encode(createCompletedCodexSse("Hello")));
-					controller.close();
+	describe("provider response metadata", () => {
+		it.each([
+			["created model", "gpt-6.1-sol", undefined, { model: "gpt-6.1-sol" }],
+			["different server model", "grok-4.7-build", undefined, { model: "grok-4.7-build" }],
+			["conflicting server models", "gpt-6.1-sol", "grok-4.7-build", { identityConflict: true }],
+			["later server model", undefined, "grok-4.7-build", { model: "grok-4.7-build" }],
+			["empty created model", "", "gpt-6.1-sol", { model: "gpt-6.1-sol" }],
+			["no server model", undefined, undefined, undefined],
+			["non-string server model", 42, undefined, undefined],
+			["blank server model", "   ", undefined, undefined],
+		] as const)("reports one SSE response with %s", async (_name, createdModel, laterModel, expectedMetadata) => {
+			const model = { ...createCodexTestModel(), id: "gpt-6.1-sol", preferWebsockets: false };
+			const onResponse = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {});
+			const events = [
+				{ type: "response.created", response: { id: "resp_identity", model: createdModel } },
+				{ type: "response.in_progress", response: { id: "resp_identity", model: laterModel } },
+			];
+			const sse =
+				events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("") + createCompletedCodexSse("Hello");
+			const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+				apiKey: createCodexTestToken(),
+				fetch: async () =>
+					new Response(sse, {
+						status: 200,
+						headers: { "Content-Type": "text/event-stream", "X-Request-Id": "req_identity" },
+					}),
+				onResponse,
+			}).result();
+
+			expect(result.stopReason).toBe("stop");
+			expect(onResponse).toHaveBeenCalledTimes(1);
+			expect(onResponse).toHaveBeenCalledWith(
+				{
+					status: 200,
+					headers: { "content-type": "text/event-stream", "x-request-id": "req_identity" },
+					requestId: "req_identity",
+					...(expectedMetadata === undefined ? {} : { metadata: expectedMetadata }),
 				},
-			},
-			{ highWaterMark: 0 },
-		);
-		const headers = {
-			"content-type": "text/event-stream",
-			"x-request-id": "req_sse",
-			"x-codex-primary-used-percent": "42",
-		};
-		const result = await runCodex(model, createCodexTestContext(), {
-			fetch: async () => new Response(body, { headers }),
-			onResponse,
+				model,
+			);
+			expect(onResponse.mock.calls[0]?.[1]).toBe(model);
 		});
 
-		expect(result.stopReason).toBe("stop");
-		expect(onResponse).toHaveBeenCalledTimes(1);
-		expect(onResponse).toHaveBeenCalledWith({ status: 200, headers, requestId: "req_sse" }, model);
-		expect(order).toEqual(["observer", "body"]);
-	});
+		it.each([
+			[
+				"cross-event model conflict",
+				[
+					{ type: "response.created", response: { id: "resp_conflict", model: "gpt-6.1-sol" } },
+					{ type: "response.completed", response: { status: "completed", model: "grok-4.7-build" } },
+				],
+			],
+			[
+				"intra-event model conflict",
+				[
+					{
+						type: "response.created",
+						model: "grok-4.7-build",
+						response: { id: "resp_conflict", model: "gpt-6.1-sol" },
+					},
+					{ type: "response.completed", response: { status: "completed" } },
+				],
+			],
+			[
+				"provider conflict",
+				[
+					{
+						type: "response.created",
+						response: { id: "resp_conflict", model: "gpt-6.1-sol", provider: "openai-codex" },
+					},
+					{
+						type: "response.completed",
+						response: { status: "completed", model: "gpt-6.1-sol", provider: "other-provider" },
+					},
+				],
+			],
+			[
+				"checkpoint conflict",
+				[
+					{
+						type: "response.created",
+						response: { id: "resp_conflict", model: "gpt-6.1-sol", checkpoint: "ckpt-1" },
+					},
+					{
+						type: "response.completed",
+						response: { status: "completed", model: "gpt-6.1-sol", checkpoint: "ckpt-2" },
+					},
+				],
+			],
+		] as const)(
+			"reports metadata.identityConflict=true on %s even when HTTP headers attest identity",
+			async (_name, events) => {
+				const model = { ...createCodexTestModel(), id: "gpt-6.1-sol", preferWebsockets: false };
+				const onResponse = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {});
+				const sse = events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("");
+				const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+					apiKey: createCodexTestToken(),
+					fetch: async () =>
+						new Response(sse, {
+							status: 200,
+							headers: {
+								"Content-Type": "text/event-stream",
+								"X-Request-Id": "req_conflict",
+								"X-Omp-Resolved-Model": "gpt-6.1-sol",
+								"X-Provider-Model": "gpt-6.1-sol",
+							},
+						}),
+					onResponse,
+				}).result();
 
-	it.each(["new", "prewarmed"])("notifies response observers once on a reused %s WebSocket", async opening => {
-		const order: string[] = [];
-		let upgrades = 0;
-		let requests = 0;
-		const upgradeHeaders = { "x-request-id": "req_upgrade", "x-codex-primary-used-percent": "43" };
-		await using server = Bun.serve<undefined>({
-			hostname: "127.0.0.1",
-			port: 0,
-			fetch(request, server) {
-				if (server.upgrade(request, { data: undefined, headers: upgradeHeaders })) {
-					upgrades += 1;
-					return;
-				}
-				return new Response("Expected a WebSocket upgrade", { status: 400 });
+				expect(result.stopReason).toBe("stop");
+				expect(onResponse).toHaveBeenCalledTimes(1);
+				expect(onResponse).toHaveBeenCalledWith(
+					{
+						status: 200,
+						headers: {
+							"content-type": "text/event-stream",
+							"x-request-id": "req_conflict",
+							"x-omp-resolved-model": "gpt-6.1-sol",
+							"x-provider-model": "gpt-6.1-sol",
+						},
+						requestId: "req_conflict",
+						metadata: { identityConflict: true },
+					},
+					model,
+				);
 			},
-			websocket: {
-				message(socket) {
-					order.push("request");
-					for (const event of codexResponseEvents({ text: "Hello", responseId: `resp_${++requests}` })) {
-						socket.send(JSON.stringify(event));
+		);
+
+		it("forwards consistent provider and checkpoint coordinates from lifecycle events", async () => {
+			const model = { ...createCodexTestModel(), id: "gpt-6.1-sol", preferWebsockets: false };
+			const onResponse = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {});
+			const events = [
+				{
+					type: "response.created",
+					response: { id: "resp_coords", model: "  gpt-6.1-sol  ", provider: "openai-codex" },
+				},
+				{
+					type: "response.queued",
+					checkpoint: " ckpt-2026-11 ",
+					response: { id: "resp_coords" },
+				},
+				{
+					type: "response.completed",
+					provider: "openai-codex",
+					response: { status: "completed", model: "gpt-6.1-sol", checkpoint: "ckpt-2026-11" },
+				},
+			];
+			const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+				apiKey: createCodexTestToken(),
+				fetch: async () => new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")),
+				onResponse,
+			}).result();
+
+			expect(result.stopReason).toBe("stop");
+			expect(onResponse).toHaveBeenCalledTimes(1);
+			expect(onResponse).toHaveBeenCalledWith(
+				expect.objectContaining({
+					metadata: {
+						model: "gpt-6.1-sol",
+						provider: "openai-codex",
+						checkpoint: "ckpt-2026-11",
+					},
+				}),
+				model,
+			);
+		});
+
+		it("uses a completed response model when earlier SSE events omit it and awaits the observer", async () => {
+			const model = { ...createCodexTestModel(), preferWebsockets: false };
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const onResponse = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {
+				entered.resolve();
+				await release.promise;
+			});
+			const events = [
+				{ type: "response.created", response: { id: "resp_completed_model" } },
+				{ type: "response.completed", response: { status: "completed", model: "gpt-6.1-sol" } },
+			];
+			let settled = false;
+			const result = streamOpenAICodexResponses(model, createCodexTestContext(), {
+				apiKey: createCodexTestToken(),
+				fetch: async () => new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")),
+				onResponse,
+			})
+				.result()
+				.then(value => {
+					settled = true;
+					return value;
+				});
+			await entered.promise;
+			expect(settled).toBe(false);
+			release.resolve();
+			expect((await result).stopReason).toBe("stop");
+			expect(onResponse).toHaveBeenCalledTimes(1);
+			expect(onResponse).toHaveBeenCalledWith(
+				expect.objectContaining({ metadata: { model: "gpt-6.1-sol" } }),
+				model,
+			);
+		});
+
+		it("reports only the streamed response across status retries, with the server-echoed model", async () => {
+			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			const model = { ...createCodexTestModel(), preferWebsockets: false };
+			const onResponse = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {});
+			const fetchMock = vi.fn(async () =>
+				fetchMock.mock.calls.length === 1
+					? new Response("temporarily unavailable", {
+							status: 503,
+							headers: { "content-type": "text/plain", "x-request-id": "req_retry" },
+						})
+					: new Response(
+							`data: ${JSON.stringify({ type: "response.created", response: { model: "grok-4.7-build" } })}\n\n` +
+								createCompletedCodexSse("Recovered"),
+						),
+			);
+			const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+				apiKey: createCodexTestToken(),
+				fetch: fetchMock,
+				onResponse,
+			}).result();
+			expect(result.stopReason).toBe("stop");
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+			expect(onResponse).toHaveBeenCalledTimes(1);
+			expect(onResponse).toHaveBeenCalledWith(
+				expect.objectContaining({ metadata: { model: "grok-4.7-build" } }),
+				model,
+			);
+		});
+
+		it("reports only the succeeded attempt across SSE stream-level error retries", async () => {
+			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			const model = { ...createCodexTestModel(), preferWebsockets: false };
+			const onResponse = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {});
+			const failedSse = [
+				{ type: "response.created", response: { id: "resp_failed_sse" } },
+				{ type: "error", code: "server_error", message: "transient failure" },
+			]
+				.map(event => `data: ${JSON.stringify(event)}\n\n`)
+				.join("");
+			const okCreated = JSON.stringify({
+				type: "response.created",
+				response: { id: "resp_ok_sse", model: "gpt-6.1-sol" },
+			});
+			const fetchMock = vi.fn(async () =>
+				fetchMock.mock.calls.length === 1
+					? new Response(failedSse, {
+							status: 200,
+							headers: { "content-type": "text/event-stream", "x-request-id": "req_sse_failed" },
+						})
+					: new Response(`data: ${okCreated}\n\n` + createCompletedCodexSse("Recovered"), {
+							status: 200,
+							headers: { "content-type": "text/event-stream", "x-request-id": "req_sse_ok" },
+						}),
+			);
+			const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+				apiKey: createCodexTestToken(),
+				fetch: fetchMock,
+				onResponse,
+			}).result();
+
+			expect(result.stopReason).toBe("stop");
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+			expect(onResponse).toHaveBeenCalledTimes(1);
+			expect(onResponse).toHaveBeenCalledWith(
+				{
+					status: 200,
+					headers: { "content-type": "text/event-stream", "x-request-id": "req_sse_ok" },
+					requestId: "req_sse_ok",
+					metadata: { model: "gpt-6.1-sol" },
+				},
+				model,
+			);
+		});
+
+		it("does not invoke onResponse when a stream aborts before completion", async () => {
+			const model = { ...createCodexTestModel(), preferWebsockets: false };
+			const controller = new AbortController();
+			const onResponse = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {
+				throw new Error("observer must not run on abort");
+			});
+			const encoder = new TextEncoder();
+			const createdEvent = JSON.stringify({
+				type: "response.created",
+				response: { id: "resp_abort", model: "gpt-6.1-sol" },
+			});
+			const fetchMock: FetchImpl = async (input, init) => {
+				const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+				let abortListener: (() => void) | undefined;
+				const body = new ReadableStream<Uint8Array>({
+					start(streamController) {
+						streamController.enqueue(encoder.encode(`data: ${createdEvent}\n\n`));
+						abortListener = () => {
+							streamController.error(new DOMException("Aborted", "AbortError"));
+						};
+						if (signal?.aborted) {
+							queueMicrotask(() => abortListener?.());
+						} else {
+							signal?.addEventListener("abort", abortListener, { once: true });
+						}
+					},
+					cancel() {
+						if (abortListener) signal?.removeEventListener("abort", abortListener);
+					},
+				});
+				return new Response(body, {
+					status: 200,
+					headers: { "content-type": "text/event-stream", "x-request-id": "req_abort" },
+				});
+			};
+
+			const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+				apiKey: createCodexTestToken(),
+				signal: controller.signal,
+				fetch: fetchMock,
+				onSseEvent: event => {
+					if (event.data.includes("resp_abort")) controller.abort();
+				},
+				onResponse,
+			}).result();
+
+			expect(result.stopReason).toBe("aborted");
+			expect(onResponse).not.toHaveBeenCalled();
+		});
+
+		const startCodexLoopbackWs = (
+			onMessage: (ws: Bun.ServerWebSocket<undefined>, frame: string) => void,
+			upgradeHeaders?: Record<string, string>,
+		) => {
+			let socketsCreated = 0;
+			const server = Bun.serve<undefined>({
+				port: 0,
+				fetch(req, srv) {
+					if (srv.upgrade(req, { headers: upgradeHeaders })) {
+						socketsCreated += 1;
+						return undefined;
+					}
+					return new Response("upgrade required", { status: 426 });
+				},
+				websocket: {
+					message(ws, message) {
+						onMessage(ws, String(message));
+					},
+				},
+			});
+			const baseUrl = `http://127.0.0.1:${server.port}`;
+			const model = createCodexTestModel(baseUrl);
+			return {
+				server,
+				model,
+				socketsCreated: () => socketsCreated,
+				stop: () => server.stop(true),
+			};
+		};
+
+		it("keeps WebSocket 101 handshake headers off turns and forwards response.metadata headers", async () => {
+			const onResponse = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {});
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			let responses = 0;
+			const loopback = startCodexLoopbackWs(
+				ws => {
+					responses += 1;
+					if (responses === 1) {
+						ws.send(
+							JSON.stringify({
+								type: "response.metadata",
+								headers: {
+									"X-Request-Id": "req_ws_turn_1",
+									"X-Omp-Resolved-Model": "gpt-6.1-sol",
+								},
+							}),
+						);
+						ws.send(
+							JSON.stringify({
+								type: "response.created",
+								response: { id: "resp_1", model: "gpt-6.1-sol" },
+							}),
+						);
+					} else {
+						ws.send(
+							JSON.stringify({
+								type: "response.created",
+								response: { id: "resp_2" },
+							}),
+						);
+					}
+					for (const event of codexResponseEvents({
+						terminalType: "response.done",
+						messageId: `msg_${responses}`,
+						responseId: `resp_${responses}`,
+						text: "Hello",
+					}).slice(1)) {
+						ws.send(JSON.stringify(event));
 					}
 				},
-			},
-		});
-		const model = createCodexTestModel(server.url.href);
-		const onResponse = vi.fn(async () => {
-			await Promise.resolve();
-			order.push("observer");
-		});
-		using options = wsSession("ws-response-observer", { onResponse, fetch: undefined });
-		if (opening === "prewarmed")
-			await prewarmOpenAICodexResponses(model, { ...options, captureResponseHeaders: true });
-		const context = createCodexTestContext();
-		const first = await runCodex(model, context, options);
-		const second = await runCodex(model, nextTurn(context, first, "Next"), options);
-
-		expect([first.stopReason, second.stopReason]).toEqual(["stop", "stop"]);
-		expect(onResponse).toHaveBeenCalledTimes(1);
-		expect(onResponse).toHaveBeenCalledWith(
-			expect.objectContaining({
-				status: 101,
-				headers: expect.objectContaining(upgradeHeaders),
-				requestId: "req_upgrade",
-				metadata: { transport: "websocket", phase: "handshake" },
-			}),
-			model,
-		);
-		expect(upgrades).toBe(1);
-		expect(order).toEqual(["observer", "request", "request"]);
-	});
-
-	it("falls back to SSE after one rejected upgrade while a response observer inspects it", async () => {
-		let upgrades = 0;
-		await using server = Bun.serve({
-			hostname: "127.0.0.1",
-			port: 0,
-			fetch(request) {
-				if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
-					upgrades += 1;
-					return new Response("Forbidden", { status: 403 });
+				{
+					"x-request-id": "req_ws_handshake",
+					"x-omp-resolved-model": "gpt-6.1-sol",
+				},
+			);
+			const { model } = loopback;
+			try {
+				for (let turn = 0; turn < 2; turn++) {
+					const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+						apiKey: createCodexTestToken(),
+						sessionId: "ws-response-identity",
+						providerSessionState,
+						onResponse,
+						fetch: async () => {
+							throw new Error("WebSocket identity test must not fall back to HTTP");
+						},
+					}).result();
+					expect(result.stopReason).toBe("stop");
 				}
-				return sseResponse(createCompletedCodexSse("Hello"), { "x-request-id": "req_sse" });
-			},
+				expect(loopback.socketsCreated()).toBe(1);
+				expect(onResponse).toHaveBeenCalledTimes(2);
+				expect(onResponse.mock.calls[0]).toEqual([
+					{
+						status: 101,
+						headers: {
+							"x-request-id": "req_ws_turn_1",
+							"x-omp-resolved-model": "gpt-6.1-sol",
+						},
+						metadata: { model: "gpt-6.1-sol" },
+					},
+					model,
+				]);
+				expect(onResponse.mock.calls[1]).toEqual([
+					{
+						status: 101,
+						headers: {},
+					},
+					model,
+				]);
+				expect(onResponse.mock.calls[0]?.[1]).toBe(model);
+				expect(onResponse.mock.calls[1]?.[1]).toBe(model);
+			} finally {
+				for (const state of providerSessionState.values()) state.close();
+				loopback.stop();
+			}
 		});
-		const onResponse = vi.fn(async () => {});
-		const model = createCodexTestModel(server.url.href);
-		using options = wsSession("ws-rejected-observer", { onResponse, fetch: undefined });
-		const result = await runCodex(model, createCodexTestContext(), options);
 
-		expect(result.stopReason).toBe("stop");
-		expect(upgrades).toBe(1);
-		expect(onResponse).toHaveBeenCalledTimes(1);
-		expect(onResponse).toHaveBeenCalledWith(expect.objectContaining({ status: 200, requestId: "req_sse" }), model);
+		it("flags conflicting identity headers across same-turn WebSocket response.metadata events", async () => {
+			const onResponse = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {});
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			let turn = 0;
+			const loopback = startCodexLoopbackWs(ws => {
+				turn += 1;
+				if (turn === 1) {
+					ws.send(
+						JSON.stringify({
+							type: "response.metadata",
+							headers: {
+								"X-Omp-Resolved-Model": "gpt-6.1-sol",
+								"X-Request-Id": "req_conflict_1",
+							},
+						}),
+					);
+					ws.send(
+						JSON.stringify({
+							type: "response.metadata",
+							headers: {
+								"X-Omp-Resolved-Model": "grok-4.7-build",
+								"X-Request-Id": "req_conflict_2",
+							},
+						}),
+					);
+				} else {
+					ws.send(
+						JSON.stringify({
+							type: "response.metadata",
+							headers: {
+								"X-Omp-Resolved-Model": "gpt-6.1-sol",
+								"X-Request-Id": "req_same_1",
+							},
+						}),
+					);
+					ws.send(
+						JSON.stringify({
+							type: "response.metadata",
+							headers: {
+								"X-Omp-Resolved-Model": "  gpt-6.1-sol  ",
+								"X-Request-Id": "req_same_2",
+							},
+						}),
+					);
+					ws.send(
+						JSON.stringify({
+							type: "response.metadata",
+							headers: {
+								"X-Omp-Resolved-Model": "   ",
+							},
+						}),
+					);
+				}
+				ws.send(
+					JSON.stringify({
+						type: "response.created",
+						response: { id: `resp_meta_${turn}`, model: "gpt-6.1-sol" },
+					}),
+				);
+				for (const event of codexResponseEvents({
+					terminalType: "response.done",
+					messageId: `msg_meta_${turn}`,
+					responseId: `resp_meta_${turn}`,
+					text: "Hello",
+				}).slice(1)) {
+					ws.send(JSON.stringify(event));
+				}
+			});
+			const { model } = loopback;
+			try {
+				for (let index = 0; index < 2; index++) {
+					const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+						apiKey: createCodexTestToken(),
+						sessionId: "ws-multi-metadata-identity",
+						providerSessionState,
+						onResponse,
+						fetch: async () => {
+							throw new Error("WebSocket multi-metadata test must not fall back to HTTP");
+						},
+					}).result();
+					expect(result.stopReason).toBe("stop");
+				}
+				expect(onResponse).toHaveBeenCalledTimes(2);
+				expect(onResponse.mock.calls[0]).toEqual([
+					{
+						status: 101,
+						headers: {
+							"x-omp-resolved-model": "grok-4.7-build",
+							"x-request-id": "req_conflict_2",
+						},
+						metadata: { identityConflict: true },
+					},
+					model,
+				]);
+				expect(onResponse.mock.calls[1]).toEqual([
+					{
+						status: 101,
+						headers: {
+							"x-omp-resolved-model": "gpt-6.1-sol",
+							"x-request-id": "req_same_2",
+						},
+						metadata: { model: "gpt-6.1-sol" },
+					},
+					model,
+				]);
+			} finally {
+				for (const state of providerSessionState.values()) state.close();
+				loopback.stop();
+			}
+		});
+
+		it("reports only the SSE response on WebSocket mid-stream failure fallback", async () => {
+			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			const onResponse = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {});
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			let wsAttempts = 0;
+			const loopback = startCodexLoopbackWs(
+				ws => {
+					wsAttempts += 1;
+					ws.send(
+						JSON.stringify({
+							type: "response.metadata",
+							headers: { "x-request-id": `req_ws_drop_${wsAttempts}` },
+						}),
+					);
+					ws.send(
+						JSON.stringify({
+							type: "response.created",
+							response: { id: `resp_ws_drop_${wsAttempts}` },
+						}),
+					);
+					ws.close(1006);
+				},
+				{ "x-omp-resolved-model": "stale-ws-model" },
+			);
+			const { model } = loopback;
+			const fallbackCreated = JSON.stringify({
+				type: "response.created",
+				response: { id: "resp_sse_fallback", model: "gpt-6.1-sol" },
+			});
+			const fetchMock = vi.fn(async () => {
+				return new Response(`data: ${fallbackCreated}\n\n` + createCompletedCodexSse("SSE recovered"), {
+					status: 200,
+					headers: { "content-type": "text/event-stream", "x-request-id": "req_sse_fallback" },
+				});
+			});
+			try {
+				const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+					apiKey: createCodexTestToken(),
+					sessionId: "ws-fallback-identity",
+					providerSessionState,
+					fetch: fetchMock,
+					onResponse,
+				}).result();
+
+				expect(result.stopReason).toBe("stop");
+				expect(wsAttempts).toBeGreaterThanOrEqual(1);
+				expect(fetchMock).toHaveBeenCalledTimes(1);
+				expect(onResponse).toHaveBeenCalledTimes(1);
+				expect(onResponse).toHaveBeenCalledWith(
+					{
+						status: 200,
+						headers: { "content-type": "text/event-stream", "x-request-id": "req_sse_fallback" },
+						requestId: "req_sse_fallback",
+						metadata: { model: "gpt-6.1-sol" },
+					},
+					model,
+				);
+			} finally {
+				for (const state of providerSessionState.values()) state.close();
+				loopback.stop();
+			}
+		});
+
+		it("reports only the SSE response when a concurrent request hits a busy WebSocket", async () => {
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			const turn2OnPayloadEntered = Promise.withResolvers<void>();
+			const turn1WsSent = Promise.withResolvers<void>();
+			const releaseTurn1 = Promise.withResolvers<void>();
+			const onResponse1 = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {});
+			const onResponse2 = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {});
+			let wsSendCount = 0;
+
+			const loopback = startCodexLoopbackWs(
+				ws => {
+					wsSendCount += 1;
+					turn1WsSent.resolve();
+					void releaseTurn1.promise.then(() => {
+						ws.send(
+							JSON.stringify({ type: "response.created", response: { id: "resp_ws_1", model: "gpt-6.1-sol" } }),
+						);
+						for (const event of codexResponseEvents({
+							terminalType: "response.done",
+							messageId: "msg_ws_1",
+							responseId: "resp_ws_1",
+							text: "WS turn",
+						}).slice(1)) {
+							ws.send(JSON.stringify(event));
+						}
+					});
+				},
+				{ "x-omp-resolved-model": "stale-handshake-model" },
+			);
+			const { model } = loopback;
+
+			const busyCreated = JSON.stringify({
+				type: "response.created",
+				response: { id: "resp_sse_busy", model: "gpt-6.1-sol" },
+			});
+			const fetchMock = vi.fn(async () => {
+				return new Response(`data: ${busyCreated}\n\n` + createCompletedCodexSse("SSE busy fallback"), {
+					status: 200,
+					headers: { "content-type": "text/event-stream", "x-request-id": "req_sse_busy" },
+				});
+			});
+
+			try {
+				const turn1 = streamOpenAICodexResponses(model, createCodexTestContext(), {
+					apiKey: createCodexTestToken(),
+					sessionId: "ws-busy-identity",
+					providerSessionState,
+					onPayload: async () => {
+						await turn2OnPayloadEntered.promise;
+						return undefined;
+					},
+					fetch: async () => {
+						throw new Error("Primary turn must stay on WebSocket");
+					},
+					onResponse: onResponse1,
+				}).result();
+
+				const turn2 = streamOpenAICodexResponses(model, createCodexTestContext(), {
+					apiKey: createCodexTestToken(),
+					sessionId: "ws-busy-identity",
+					providerSessionState,
+					onPayload: async () => {
+						turn2OnPayloadEntered.resolve();
+						await turn1WsSent.promise;
+						return undefined;
+					},
+					fetch: fetchMock,
+					onResponse: onResponse2,
+				}).result();
+
+				expect((await turn2).stopReason).toBe("stop");
+				releaseTurn1.resolve();
+				expect((await turn1).stopReason).toBe("stop");
+
+				expect(wsSendCount).toBe(1);
+				expect(fetchMock).toHaveBeenCalledTimes(1);
+				expect(onResponse2).toHaveBeenCalledTimes(1);
+				expect(onResponse2).toHaveBeenCalledWith(
+					{
+						status: 200,
+						headers: { "content-type": "text/event-stream", "x-request-id": "req_sse_busy" },
+						requestId: "req_sse_busy",
+						metadata: { model: "gpt-6.1-sol" },
+					},
+					model,
+				);
+				expect(onResponse1).toHaveBeenCalledTimes(1);
+				expect(onResponse1).toHaveBeenCalledWith(
+					{
+						status: 101,
+						headers: {},
+						metadata: { model: "gpt-6.1-sol" },
+					},
+					model,
+				);
+			} finally {
+				for (const state of providerSessionState.values()) state.close();
+				loopback.stop();
+			}
+		});
+
+		it("detects trailing SSE conflicts and skips failed WS fallback in compaction streams", async () => {
+			const sseModel = { ...createCodexTestModel(), preferWebsockets: false };
+			const sseOnResponse = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {});
+			const conflictEvents = [
+				{ type: "response.created", response: { id: "resp_c", model: "gpt-6.1-sol" } },
+				{ type: "response.completed", response: { id: "resp_c", status: "completed", model: "gpt-6.1-sol" } },
+				{ type: "response.done", response: { id: "resp_c", status: "completed", model: "grok-4.7-build" } },
+			];
+			const sseStream = await openCodexCompactionEventStream(
+				sseModel,
+				{ model: sseModel.id, input: [{ type: "compaction_trigger" }] },
+				{
+					apiKey: createCodexTestToken(),
+					fetch: async () =>
+						new Response(conflictEvents.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+							status: 200,
+							headers: {
+								"content-type": "text/event-stream",
+								"x-omp-resolved-model": "gpt-6.1-sol",
+							},
+						}),
+					onResponse: sseOnResponse,
+				},
+			);
+			for await (const _event of sseStream) {
+				// Drain full compaction stream without breaking on first terminal event.
+			}
+			expect(sseOnResponse).toHaveBeenCalledTimes(1);
+			expect(sseOnResponse).toHaveBeenCalledWith(
+				{
+					status: 200,
+					headers: {
+						"content-type": "text/event-stream",
+						"x-omp-resolved-model": "gpt-6.1-sol",
+					},
+					metadata: { identityConflict: true },
+				},
+				sseModel,
+			);
+
+			const wsModel = createCodexTestModel();
+			const wsOnResponse = vi.fn(async (_response: ProviderResponseMetadata, _model?: Model) => {});
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			class FailingCompactionWebSocket extends MockWebSocket {
+				constructor(url: string, options?: WsOptions) {
+					super(url, options);
+					this.scheduleOpen();
+				}
+				override send(): void {
+					this.sendJson({ type: "response.created", response: { id: "resp_compact_ws" } });
+					this.readyState = MockWebSocket.CLOSED;
+					this.emit("close", { code: 1006 } as CloseEvent);
+				}
+			}
+			installWebSocket(FailingCompactionWebSocket);
+			const fallbackEvents = [
+				{ type: "response.created", response: { id: "resp_fallback", model: "gpt-6.1-sol" } },
+				{ type: "response.completed", response: { id: "resp_fallback", status: "completed" } },
+			];
+			try {
+				const fallbackStream = await openCodexCompactionEventStream(
+					wsModel,
+					{ model: wsModel.id, input: [{ type: "compaction_trigger" }] },
+					{
+						apiKey: createCodexTestToken(),
+						sessionId: "compact-ws-fallback-identity",
+						providerSessionState,
+						fetch: async () =>
+							new Response(fallbackEvents.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+								status: 200,
+								headers: { "content-type": "text/event-stream", "x-request-id": "req_compact_sse" },
+							}),
+						onResponse: wsOnResponse,
+					},
+				);
+				for await (const _event of fallbackStream) {
+					// Drain fallback SSE compaction stream.
+				}
+				expect(wsOnResponse).toHaveBeenCalledTimes(1);
+				expect(wsOnResponse).toHaveBeenCalledWith(
+					{
+						status: 200,
+						headers: { "content-type": "text/event-stream", "x-request-id": "req_compact_sse" },
+						requestId: "req_compact_sse",
+						metadata: { model: "gpt-6.1-sol" },
+					},
+					wsModel,
+				);
+			} finally {
+				for (const state of providerSessionState.values()) state.close();
+			}
+		});
 	});
 
 	it.each(["arguments.done", "output_item.done", "terminal"])(
@@ -355,6 +1062,89 @@ describe("openai-codex streaming", () => {
 		provider: "codex-proxy",
 		baseUrl: "http://127.0.0.1:2455/backend-api/codex",
 	} as const;
+
+	it("routes prewarm and SSE requests to /responses when codexResponsesEndpoint is standard", async () => {
+		const token = createCodexTestToken();
+		const context = createCodexTestContext();
+		const requestedUrls: string[] = [];
+		const wsUrls: string[] = [];
+		const sse = createCompletedCodexSse("Hello");
+		const fetchMock = vi.fn(async (input: string | URL | Request) => {
+			requestedUrls.push(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+		});
+
+		class RecordingWebSocket extends MockWebSocket {
+			constructor(url: string, options?: WsOptions) {
+				super(url, options);
+				wsUrls.push(url);
+				this.scheduleOpen();
+			}
+		}
+		installWebSocket(RecordingWebSocket);
+
+		const prewarmModel: Model<"openai-codex-responses"> = buildModel({
+			id: "gpt-6.1-sol",
+			name: "gpt-6.1-sol",
+			api: "openai-codex-responses",
+			provider: "gateway",
+			baseUrl: "https://gateway.example.com/v1",
+			compat: { codexResponsesEndpoint: "standard" },
+			reasoning: true,
+			preferWebsockets: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 128000,
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		try {
+			await prewarmOpenAICodexResponses(prewarmModel, {
+				apiKey: token,
+				sessionId: "ws-standard-endpoint",
+				providerSessionState,
+			});
+			expect(wsUrls).toEqual(["wss://gateway.example.com/v1/responses"]);
+		} finally {
+			for (const state of providerSessionState.values()) state.close();
+		}
+
+		for (const baseUrl of [
+			"https://gateway.example.com/v1",
+			"https://gateway.example.com/v1/responses",
+			"https://gateway.example.com/v1/codex",
+			"https://gateway.example.com/v1/codex/responses",
+		]) {
+			const model: Model<"openai-codex-responses"> = {
+				...buildModel({
+					id: "gpt-6.1-sol",
+					name: "gpt-6.1-sol",
+					api: "openai-codex-responses",
+					provider: "gateway",
+					baseUrl,
+					compat: { codexResponsesEndpoint: "standard" },
+					reasoning: true,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 128000,
+					maxTokens: 128000,
+				}),
+				preferWebsockets: false,
+			};
+			const result = await streamOpenAICodexResponses(model, context, {
+				apiKey: token,
+				fetch: fetchMock as FetchImpl,
+			}).result();
+			expect(result.stopReason).toBe("stop");
+		}
+
+		expect(requestedUrls).toEqual([
+			"https://gateway.example.com/v1/responses",
+			"https://gateway.example.com/v1/responses",
+			"https://gateway.example.com/v1/responses",
+			"https://gateway.example.com/v1/responses",
+		]);
+	});
 
 	it("omits chatgpt account headers for opaque custom provider API keys", async () => {
 		const fetchMock = captureFetch();

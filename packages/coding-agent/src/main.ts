@@ -1935,6 +1935,9 @@ export async function runRootCommand(
 		if (parsedArgs.noJudge) cfgNoJudge.override(settingsInstance, true);
 		if (parsedArgs.noSpotlight) cfgNoSpotlight.override(settingsInstance, true);
 		if (parsedArgs.offline) cfgOffline.override(settingsInstance, true);
+		if (parsedArgs.ptc) {
+			settingsInstance.override("tools.ptc.mode", parsedArgs.ptc);
+		}
 		if (isRpcMode(parsedArgs.mode)) applyProtocolDefaults("rpc", settingsInstance);
 		else if (parsedArgs.mode === "acp") applyProtocolDefaults("acp", settingsInstance);
 
@@ -1979,6 +1982,11 @@ export async function runRootCommand(
 		if (parsedArgs.hideThinking) cfgHideThinkingBlock.override(settingsInstance, true);
 		if (parsedArgs.advisor) cfgAdvisorEnabled.override(settingsInstance, true);
 		if (parsedArgs.waitAsync) cfgAsyncPrintWake.override(settingsInstance, true);
+		if (parsedArgs.consult) settingsInstance.override("consult.enabled", true);
+		if (parsedArgs.consultModel) {
+			settingsInstance.override("consult.enabled", true);
+			settingsInstance.override("consult.model", parsedArgs.consultModel);
+		}
 		if (parsedArgs.externalThinking) cfgExternalThinking.override(settingsInstance, true);
 		if (parsedArgs.spinnerInterval !== undefined) {
 			cfgTuiSpinnerInterval.override(settingsInstance, parsedArgs.spinnerInterval);
@@ -2238,6 +2246,7 @@ export async function runRootCommand(
 				autoTitle: isInteractive,
 				showsTitle: isProtocolMode,
 				deferHintCompression: isInteractive,
+				...(isInteractive ? { allowHeadlessGoalContinuation: false } : {}),
 				settings: settingsInstance,
 				telemetry: startupTelemetry,
 				topLevelExtensions: startupTopLevelExtensions,

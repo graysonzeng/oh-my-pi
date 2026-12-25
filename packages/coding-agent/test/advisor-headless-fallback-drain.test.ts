@@ -60,6 +60,7 @@ describe("headless advisor drain with a fallback reviewer", () => {
 		});
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
+			"advisor.allowSameModel": true,
 			"retry.baseDelayMs": 1,
 			"retry.fallbackChains": { advisor: [`anthropic/${BACKUP_ADVISOR}`] },
 		});

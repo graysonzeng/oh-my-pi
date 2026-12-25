@@ -11,6 +11,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { ContextUsage } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { cfgStatusLineContextLine } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
 import type { StatusLineSettings } from "@oh-my-pi/pi-coding-agent/ui/status/facts";
 import {
@@ -181,6 +182,23 @@ describe("status line context usage", () => {
 		expect(line.facts()).toMatchObject({ promptCache: { nextTokens: 300 } });
 		line.previewSettings({ preset: "custom" });
 		expect(line.facts().promptCache).toBeUndefined();
+	});
+
+	it("keeps context usage in a capsule by default instead of embedding it in the gauge", () => {
+		expect(cfgStatusLineContextLine.default).toBe("annotated");
+		const line = statusLine(
+			usageSession(() => ({ tokens: 213_000, contextWindow: 500_000, percent: 42.6 }), 500_000),
+			{
+				preset: "custom",
+				leftSegments: ["pi", "context_pct", "cost"],
+				rightSegments: ["session_name"],
+				separator: "powerline-thin",
+			},
+		);
+		const plain = Bun.stripANSI(lineText(line));
+		expect(plain).toContain("42.6%/500K");
+		expect(plain).not.toMatch(/(?:^|[^0-9.])42%(?:[^0-9/]|$)/);
+		expect(plain).not.toMatch(/(?:^|[^0-9.])43%(?:[^0-9/]|$)/);
 	});
 
 	it.each([

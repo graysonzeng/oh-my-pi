@@ -69,7 +69,9 @@ describe("SessionManager.peekSessionInit", () => {
 			tools: ["read", "bash", "yield"],
 			spawns: "task",
 			readSummarize: false,
+			outputTruncation: false,
 			restrictToolNames: true,
+			performanceClass: "review",
 		};
 		const first = { systemPrompt: ["first"], task: "t1", tools: ["read"], spawns: "" };
 		const { cwd, file } = persistedSession([first, latest], owns ? storage : undefined);

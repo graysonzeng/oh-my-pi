@@ -39,7 +39,6 @@ export function isZeroCostXaiOAuthReference(candidate: Model<Api>): boolean {
 		candidate.cost.cacheWrite === 0
 	);
 }
-
 /**
  * Whether `candidate` should replace `existing` as the reference for an id: largest limits win, then
  * (with `preferCachePricing`) complete cache pricing, then first-party OpenAI entries.

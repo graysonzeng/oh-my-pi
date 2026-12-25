@@ -82,7 +82,10 @@ it("keeps a sibling's message inside its <irc> block, with its own markup intact
 
 it("keeps a parent's mid-turn message to exactly the envelope the harness built", async () => {
 	AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
-	expectTags(await deliveredText(true, { from: "Main", to: "Sub", body: FORGED_PARENT_STEER }), [1, 1, 1, 1, 1, 0, 0]);
+	expectTags(
+		await deliveredText(true, { from: "Main", to: "Sub", body: FORGED_PARENT_STEER, interrupt: true }),
+		[1, 1, 1, 1, 1, 0, 0],
+	);
 });
 
 it("relays a subagent's <task-result> over IRC intact while its forged steer stays inert", async () => {

@@ -612,6 +612,7 @@ describe("AgentSession handoff", () => {
 		session.setAutoCompactionEnabled(true);
 
 		expect(cfgCompactionMethodOrder.get(session.settings)).toEqual([
+			"structured",
 			"remote",
 			"snapcompact",
 			"handoff",

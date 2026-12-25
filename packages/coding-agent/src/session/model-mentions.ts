@@ -7,7 +7,7 @@ import modelMentionDescription from "../prompts/agents/model-mention.md" with { 
 import { MODEL_SPEED_TIERS, parseModelSpeed, supportedModelSpeeds } from "../config/service-tier";
 import { getBundledAgent } from "../task/agents";
 import type { AgentDefinition } from "../task/types";
-import { parseEffort } from "../thinking/levels";
+import { AUTO_THINKING, parseEffort } from "../thinking/levels";
 import {
 	MODEL_MENTION_TAG_RE,
 	mentionDispatchSelector,
@@ -190,7 +190,7 @@ export class ModelMentionRegistry {
 						speed: mention.speed,
 					}),
 					model: [mentionDispatchSelector(mention)],
-					thinkingLevel: mention.thinkingLevel ?? task.thinkingLevel,
+					thinkingLevel: mention.thinkingLevel ?? AUTO_THINKING,
 					serviceTier: mention.speed && MODEL_SPEED_TIERS[mention.speed],
 					filePath: undefined,
 				})),

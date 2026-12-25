@@ -548,8 +548,8 @@ it("keeps the committed skill listing on the first request after a warm IRC wake
 	expect(await child.output()).toBe(REPORT);
 	await settle();
 	const requestPrompt = (index: number) => child.mock.calls[index]!.context.systemPrompt!.join("\n");
-	expect(requestPrompt(0)).toContain("- hidden-on-refresh:");
-	expect(requestPrompt(0)).toContain("- hidden-later:");
+	expect(requestPrompt(0)).toContain("- `skill://hidden-on-refresh`:");
+	expect(requestPrompt(0)).toContain("- `skill://hidden-later`:");
 	expect(child.mock.calls[0]!.context.tools?.map(tool => tool.name)).toContain("late_tool");
 
 	const session = localSession(AgentRegistry.global().get(AGENT_ID)!.session!);
@@ -558,8 +558,8 @@ it("keeps the committed skill listing on the first request after a warm IRC wake
 	expect((await send(PARENT_ID, WAKE_BODY)).outcome).toBe("woken");
 	await settle();
 	const lastPrompt = requestPrompt(child.mock.calls.length - 1);
-	expect(lastPrompt).not.toContain("- hidden-on-refresh:");
-	expect(lastPrompt).toContain("- hidden-later:");
+	expect(lastPrompt).not.toContain("- `skill://hidden-on-refresh`:");
+	expect(lastPrompt).toContain("- `skill://hidden-later`:");
 
 	// The mock keeps no prompt cache, so this hide folds into the committed listing at once.
 	await session.setSkillHidden("hidden-later", true);
@@ -572,8 +572,8 @@ it("keeps the committed skill listing on the first request after a warm IRC wake
 		expect((await send(PARENT_ID, WAKE_BODY)).outcome).toBe("revived");
 		await settle();
 		expect(child.mock.calls[warmCall]!.context.tools?.map(tool => tool.name)).toContain("late_tool");
-		expect(requestPrompt(warmCall)).not.toContain("- hidden-on-refresh:");
-		expect(requestPrompt(warmCall)).not.toContain("- hidden-later:");
+		expect(requestPrompt(warmCall)).not.toContain("- `skill://hidden-on-refresh`:");
+		expect(requestPrompt(warmCall)).not.toContain("- `skill://hidden-later`:");
 	}
 
 	const revived = localSession(AgentRegistry.global().get(AGENT_ID)!.session!);

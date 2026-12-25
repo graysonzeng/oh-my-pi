@@ -1,7 +1,8 @@
-Glob files/dirs: `;`-separated paths or internal URLs (local://*.md, omp://**/*.md); default workspace root.
+Glob files/dirs: `;`-separated paths or internal URLs (`local://*.md`, `omp://**/*.md`); default workspace root. `memory://` globs are supported. `ssh://` has no local path; use `read`.
 `gitignore` and `hidden` default true; ignored dotfiles need `gitignore: false`. A `!glob` entry excludes matching files and folders below the searched paths (`src/**/*.ts;!**/*.test.ts`). Newest-first by directory; dirs end `/`.
 `{a,b}` alternates; braces without a comma (`{rule}*.md`) are literal. No backslash escapes: `[*]`, `[?]`, `[[]` match those literally. Separate globs with `;`; a space between globs that each start with a glob token or a directory (`*.ts *.md`, `src/*.ts test/*.ts`) also splits, otherwise it stays part of the name.
+Independent globs whose patterns are already known MUST share one turn.
 {% if eagerDelegation or hasFind %}
 {% if hasFind %}Behavior search → `find`.{% endif %}
-{% if eagerDelegation %}Multi-round discovery → {% if scoutAvailable %}Task + scout{% else %}Task{% endif %}.{% endif %}
+{% if eagerDelegation %}Handle bounded discovery directly. Broad multi-round discovery → {% if scoutAvailable %}Task + scout{% else %}Task{% endif %} only when delegation benefits outweigh handoff costs.{% endif %}
 {% endif %}

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
+import type { HubActionQueueHints } from "./view-model/overlays/agent-hub-action-queue";
 import { type AgentCostSnapshot, type AgentTreeSpend, aggregateCost } from "./view-model/overlays/agent-hub-projection";
 import type { AgentTranscriptEntry, AgentTranscriptSource } from "./view-model/overlays/agent-transcript-viewer";
 import type { ObservableSession, SessionObserverRegistry } from "../task/session-observer-registry";
@@ -11,6 +12,7 @@ import { IrcBus, type IrcBusApi } from "../irc/bus";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
+import type { AgentSession } from "../session/agent-session";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import type { UsageStatistics } from "../session/session-entries";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
@@ -20,6 +22,7 @@ import { createCompactionMarker } from "../session/transcript/idle-compaction-ma
 import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
 import { jobResultOf } from "../session/transcript/tool-execution";
 import type { AgentHubProps } from "../ui/overlays/pickers/agent-hub";
+import { collectHubActionHints } from "./hub-action-hints";
 
 /** Filesystem and parser used by local and host-backed transcript viewers. */
 export const agentTranscriptSource: AgentTranscriptSource = {
@@ -65,22 +68,36 @@ export const agentTranscriptSource: AgentTranscriptSource = {
 	},
 };
 
+export interface AgentHubRuntimeOptions {
+	registry?: AgentRegistryApi;
+	lifecycle?: AgentLifecycleApi;
+	irc?: IrcBusApi;
+	activity?: AgentActivityIndex;
+	remote?: AgentHubRemote;
+	settings?: Settings;
+	sessionFile?: string | null;
+	/** Id of the session whose tree the hub lists; refs whose record names it are in scope. */
+	sessionId?: string | null;
+	/** Optional live ask-dialog / approval overlays from the TUI host. */
+	askDialogOpenForAgentIds?: () => ReadonlySet<string> | readonly string[] | undefined;
+	pendingApprovalAgentIds?: () => ReadonlySet<string> | readonly string[] | undefined;
+	pendingIntegrateAgentIds?: () => ReadonlySet<string> | readonly string[] | undefined;
+}
+
 /** Host services the Agent Hub reads (registry, lifecycle, IRC, activity), plus the transcript source its viewer reads. */
 export function createAgentHubRuntime(
-	options: {
-		registry?: AgentRegistryApi;
-		lifecycle?: AgentLifecycleApi;
-		irc?: IrcBusApi;
-		activity?: AgentActivityIndex;
-		remote?: AgentHubRemote;
-		settings?: Settings;
-		sessionFile?: string | null;
-		/** Id of the session whose tree the hub lists; refs whose record names it are in scope. */
-		sessionId?: string | null;
-	} = {},
+	options: AgentHubRuntimeOptions = {},
 ): Pick<
 	AgentHubProps<AgentRef>,
-	"registry" | "inSession" | "lifecycle" | "irc" | "activity" | "manageActivityLive" | "loadPersisted" | "getRoleInfo"
+	| "registry"
+	| "inSession"
+	| "lifecycle"
+	| "irc"
+	| "activity"
+	| "manageActivityLive"
+	| "loadPersisted"
+	| "getRoleInfo"
+	| "actionHints"
 > & { transcript: AgentTranscriptSource } {
 	const registry = options.registry ?? AgentRegistry.global();
 	const rootSessionFile = options.sessionFile?.endsWith(".jsonl") ? options.sessionFile : undefined;
@@ -89,6 +106,20 @@ export function createAgentHubRuntime(
 	// (`AgentRegistry.reopen`) swaps in a new ref on the same transcript.
 	const copied = new Set<string>();
 	const copyKey = (ref: { id: string; sessionFile: string | null }): string => `${ref.id}\0${ref.sessionFile}`;
+	const actionHints = (): HubActionQueueHints =>
+		collectHubActionHints({
+			agents: registry.list(),
+			resolveSession: id => {
+				const ref = registry.get(id);
+				const session = ref?.session;
+				return session && typeof (session as AgentSession).getGoalModeState === "function"
+					? (session as AgentSession)
+					: null;
+			},
+			askDialogOpenForAgentIds: options.askDialogOpenForAgentIds?.(),
+			pendingApprovalAgentIds: options.pendingApprovalAgentIds?.(),
+			pendingIntegrateAgentIds: options.pendingIntegrateAgentIds?.(),
+		});
 	return {
 		registry,
 		// Local roster only: a collab guest mirrors the host's registry, whose
@@ -113,6 +144,7 @@ export function createAgentHubRuntime(
 				onCopiedRef: ref => copied.add(copyKey(ref)),
 			}),
 		getRoleInfo: options.settings ? role => getRoleInfo(role, options.settings!) : undefined,
+		actionHints,
 	};
 }
 

@@ -14,6 +14,7 @@ import {
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
 import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { convertMessageToLlm } from "../src/compaction/messages";
+import { DEFAULT_SHAKE_CONFIG } from "../src/compaction/shake";
 import { createAssistantMessage } from "./helpers";
 import { messageEntry, toolResult } from "./helpers/uagent2";
 
@@ -129,6 +130,19 @@ describe("collectShakeRegions + applyShakeRegion", () => {
 		const content = convertMessageToLlm(tr)?.content;
 		expect(content).toEqual([{ type: "text", text: "[shaken]" }, image]);
 		expect(Array.isArray(content) ? content[1] : undefined).toBe(image);
+	});
+
+	test("keeps recalled original pages while shaking other eligible output in every preset", () => {
+		const recalled = messageEntry(toolResult("read_omitted_content", "original page ".repeat(2_000)));
+		const ordinary = messageEntry(toolResult("bash", "disposable output ".repeat(2_000)));
+		for (const preset of [DEFAULT_SHAKE_CONFIG, AGGRESSIVE_SHAKE_CONFIG, RESCUE_SHAKE_CONFIG]) {
+			const regions = collectShakeRegions([recalled, ordinary], tokenizer, {
+				...preset,
+				protectTokens: 0,
+				minSavings: 0,
+			});
+			expect(regions.map(region => region.entry.id)).toEqual([ordinary.id]);
+		}
 	});
 
 	test.each([

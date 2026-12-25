@@ -2741,7 +2741,11 @@ export function alibabaTokenPlanModelManagerOptions(
 				maxTokens: limits?.maxTokens ?? defaults.maxTokens,
 			};
 			if (!isDeepseekV4Generation("alibaba-token-plan", normalizedId)) return enriched;
-			return { ...enriched, reasoning: true, thinking: { mode: "effort", efforts: [Effort.High, Effort.Max] } };
+			return {
+				...enriched,
+				reasoning: true,
+				thinking: { mode: "effort", efforts: [Effort.Low, Effort.High, Effort.Max] },
+			};
 		},
 	});
 }

@@ -3,13 +3,13 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type CompactionSettings, compact, type SummaryOptions } from "@oh-my-pi/pi-agent-core/compaction";
 import { type AssistantMessage, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { createAssistantMessage } from "./helpers";
+import { checkpointSummary, createAssistantMessage } from "./helpers";
 import { makePreparation, sonnet, textReply } from "./helpers/tagent2";
 
 // The short summary is a display-only field: its failure modes must not discard a
 // completed full summary, while cancellation still cancels the whole compaction.
 
-const FULL_SUMMARY = "HISTORY SUMMARY TEXT";
+const FULL_SUMMARY = checkpointSummary({ "## Goal": "HISTORY SUMMARY TEXT" });
 const SHORT = "I fixed the thing.";
 
 /** `compact()` requests the full summary first, then the short summary; only the second call gets `shortReply`. */

@@ -446,6 +446,20 @@ const STATUS_402_QUOTA_PATTERN =
 const BILLING_ERROR_CODE_PATTERN = /^billing_(?:error|not_configured)$/i;
 const BILLING_ERROR_FIELD_PATTERN = /\b(?:type|code|param)=billing_(?:error|not_configured)(?=[\s)]|$)/i;
 
+// Prepaid top-up, not a window that resets. "run out of credits" is the xAI/Grok
+// phrasing; do not fold in usage_limit_reached or "try again in" 429s.
+const PERMANENT_TOP_UP_PATTERN = /\bout of credits\b|\bbalance[-_\s]?exhausted\b/i;
+
+/**
+ * Explicit account-billing failure that replays until credits are added.
+ * Covers 402 payment/deactivation wording and out-of-credits / balance-exhausted
+ * text, including a 503 auth_unavailable wrapper around "run out of credits".
+ * Resettable quota (`usage_limit_reached`, retry-after 429s) stays out.
+ */
+export function isPermanentBillingFailureText(message: string | undefined): boolean {
+	return message !== undefined && (STATUS_402_QUOTA_PATTERN.test(message) || PERMANENT_TOP_UP_PATTERN.test(message));
+}
+
 export function is402BillingCapBody(message: string | undefined): boolean {
 	if (message === undefined || isOpaqueStatusBody(message)) return true;
 	if (BILLING_ERROR_CODE_PATTERN.test(message) || BILLING_ERROR_FIELD_PATTERN.test(message)) return true;

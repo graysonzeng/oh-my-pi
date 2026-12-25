@@ -668,6 +668,14 @@ describe("TanCommandController", () => {
 
 			// The notice's "request below" contract holds after the restore.
 			expect(tan.appendedRoles()).toEqual(["developer", "developer", "user"]);
+			for (const call of tan.stub.appendMessage.mock.calls.slice(0, 2)) {
+				expect(call[0]).toEqual(
+					expect.objectContaining({
+						role: "developer",
+						content: expect.stringContaining('<system-notice cause="fork">'),
+					}),
+				);
+			}
 			expect(tan.stub.appendMessage.mock.calls[2]?.[0]).toEqual(
 				expect.objectContaining({
 					role: "user",

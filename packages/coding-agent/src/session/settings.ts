@@ -2,6 +2,9 @@ import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { CACHE_RETENTION_SETTING_VALUES } from "../config/cache-retention";
 import { combine, effect, register, type ScopeLike, type Setting, type SettingValueOf } from "../config/registry";
+import { cfgEditMode } from "../edit/settings";
+import { cfgEvalJs } from "../eval/settings";
+import { cfgTierXai, cfgToolsPtcMode } from "../config/workflow-settings";
 import {
 	buildServiceTierByFamily,
 	SERVICE_TIER_ANTHROPIC_OPTIONS,
@@ -38,6 +41,7 @@ import { formatKeyHint } from "../ui/keys/hints";
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMetadata } from "../thinking/levels";
 
 const EMPTY_NUMBER_RECORD: Record<string, number> = {};
+const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const EMPTY_STRING_RECORD: Record<string, string> = {};
 const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait", "vibe_wait"];
@@ -261,6 +265,45 @@ effect(cfgProvidersMaxInFlightRequests, limits =>
 // Subprocess entrypoints install explicitly; this covers hosts embedded
 // through the session/settings graph.
 installDaemonProviderSlotBroker();
+
+export const cfgProvidersOpenaiCodexCodeMode = register({
+	id: "providers.openai-codex.codeMode",
+	type: "enum",
+	values: ["off", "on", "auto"] as const,
+	default: "off",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Codex Code Mode",
+		description:
+			"Route Codex code_mode_only models (GPT-5.6) through eval. The direct tools are eval, ask, todo, yield, think, checkpoint, and rewind. Use eval cells for other session tools. Mirrors codex-rs Code Mode. 'auto' follows the model catalog flag.",
+	},
+});
+
+export const cfgProvidersOpenaiCodexCodeModeDirectTools = register({
+	id: "providers.openai-codex.codeModeDirectTools",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Codex Code Mode Direct Tools",
+		description:
+			"Extra direct tools for Codex Code Mode. The standard direct tools are eval, ask, todo, yield, think, checkpoint, and rewind.",
+	},
+});
+
+/**
+ * Settings that change the Code Mode tool partition. `edit.mode` belongs here because it renames
+ * `EditTool` on the wire (`apply_patch` vs `edit`), which the namespace metadata is keyed by.
+ */
+export const cfgCodeModeInputs = combine({
+	codeMode: cfgProvidersOpenaiCodexCodeMode,
+	directTools: cfgProvidersOpenaiCodexCodeModeDirectTools,
+	evalJs: cfgEvalJs,
+	editMode: cfgEditMode,
+	ptcMode: cfgToolsPtcMode,
+});
 
 export const cfgImagesDescribeForTextModels = register({
 	id: "images.describeForTextModels",
@@ -811,7 +854,7 @@ export const cfgTierDevin = register({
 
 /** Per-family service tiers configured by the `tier.<family>` settings; the starting `/fast` state of a fresh session. */
 export const cfgTiers = combine(
-	{ openai: cfgTierOpenai, anthropic: cfgTierAnthropic, google: cfgTierGoogle, devin: cfgTierDevin },
+	{ openai: cfgTierOpenai, anthropic: cfgTierAnthropic, google: cfgTierGoogle, devin: cfgTierDevin, xai: cfgTierXai },
 	buildServiceTierByFamily,
 );
 
