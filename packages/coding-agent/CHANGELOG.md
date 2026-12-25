@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Skill description compression now waits up to 120 seconds instead of 30, so models that always think have time to answer.
+
 ### Fixed
 
 - Ignored empty readiness probes on background commands and services while rejecting ports outside 1–65535.
