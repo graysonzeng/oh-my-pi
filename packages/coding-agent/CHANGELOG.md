@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Print mode now exits with an error when `--max-time` interrupts a tool call before a final assistant response.
 - Ignored empty readiness probes on background commands and services while rejecting ports outside 1–65535.
 - Reduced discovery noise when optional local model servers refuse connections.
 

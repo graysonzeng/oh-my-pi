@@ -9,6 +9,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS, printableEvent, runPrintMode } from "../../src/modes/print-mode";
@@ -317,6 +318,12 @@ describe("runPrintMode deadline and broken-pipe contracts", () => {
 		const mock = createMockModel({
 			responses: [{ content: [{ type: "toolCall", name: "hang", arguments: {} }] }],
 		});
+		const tempDir = await TempDir.create("@print-mode-tool-deadline-");
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"todo.enabled": false,
+		});
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("mock", "test-key");
 		const deadline = Date.now() + 400;
@@ -329,12 +336,8 @@ describe("runPrintMode deadline and broken-pipe contracts", () => {
 				deadline,
 			}),
 			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({
-				"compaction.enabled": false,
-				"retry.enabled": false,
-				"todo.enabled": false,
-			}),
-			modelRegistry: new ModelRegistry(authStorage),
+			settings,
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings }),
 			toolRegistry: new Map([[hangTool.name, hangTool]]),
 		});
 
@@ -363,6 +366,7 @@ describe("runPrintMode deadline and broken-pipe contracts", () => {
 		} finally {
 			await session.dispose();
 			authStorage.close();
+			await tempDir.remove();
 		}
 	});
 
