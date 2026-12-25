@@ -14,7 +14,9 @@ import collections as C, datetime, glob, json, os, re, sqlite3, sys, time
 
 days = int(sys.argv[1]) if len(sys.argv) > 1 else 21
 sd = sys.argv[2] if len(sys.argv) > 2 else os.path.expanduser("~/.omp/agent/sessions")
-db = sqlite3.connect(sys.argv[3] if len(sys.argv) > 3 else os.path.expanduser("~/.omp/stats.db"))
+db_path = sys.argv[3] if len(sys.argv) > 3 else os.path.expanduser("~/.omp/stats.db")
+# sqlite3.connect() would create a missing file; an empty in-memory db takes the "skipped" branch below.
+db = sqlite3.connect(db_path if os.path.isfile(db_path) else ":memory:")
 cut = time.time() - days * 86400
 role, comp, spans, idle = {}, [], [], 0.0
 edit_err = loops = 0
@@ -143,7 +145,7 @@ if "messages" in tables:
     ):
         print(f"ERR {k:4} {msg}")
 else:
-    print("ROLE (skipped: no messages table)")
+    print(f"ROLE (skipped: no messages table in {db_path}; run: omp stats --summary)")
 cor = C.Counter()
 if "user_messages" in tables:
     rx = re.compile(r"不对|重来|回滚|revert|错了|wrong|undo", re.I)
