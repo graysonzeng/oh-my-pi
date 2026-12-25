@@ -1,14 +1,21 @@
 /**
  * Contract: `--mode json` output stays linear in conversation size, print mode
- * fails loudly when `--max-time` expires before any assistant message exists,
+ * fails loudly when `--max-time` expires before a final assistant reply exists,
  * and broken stdout pipes (`EPIPE`) during teardown do not escalate into a
  * fatal error.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
-import { printableEvent, runPrintMode } from "../../src/modes/print-mode";
-import type { AgentSession, AgentSessionEvent } from "../../src/session/agent-session";
+import { PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS, printableEvent, runPrintMode } from "../../src/modes/print-mode";
+import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-session";
+import { AuthStorage } from "../../src/session/auth-storage";
+import { convertToLlm } from "../../src/session/messages";
+import { SessionManager } from "../../src/session/session-manager";
 
 const assistant: AssistantMessage = {
 	role: "assistant",
@@ -27,6 +34,7 @@ function createPrintSession(
 		lastAssistant?: AssistantMessage;
 		onPrompt?: (emit: (event: AgentSessionEvent) => void) => void | Promise<void>;
 		onTextOutputCommitted?: (committed: boolean) => void;
+		onAdvisorCatchup?: (timeoutMs: number) => void;
 	} = {},
 ): AgentSession {
 	let subscriber: ((event: AgentSessionEvent) => void) | undefined;
@@ -51,7 +59,10 @@ function createPrintSession(
 		setTextOutputCommitted: (committed: boolean) => {
 			options.onTextOutputCommitted?.(committed);
 		},
-		waitForAdvisorCatchup: async () => true,
+		waitForAdvisorCatchup: async (timeoutMs: number) => {
+			options.onAdvisorCatchup?.(timeoutMs);
+			return true;
+		},
 		prompt: async () => {
 			await options.onPrompt?.(event => subscriber?.(event));
 		},
@@ -199,6 +210,160 @@ describe("runPrintMode deadline and broken-pipe contracts", () => {
 		});
 		expect(futureDeadlineExit).toBe(0);
 		expect(stderrLines.join("")).not.toContain("Deadline exceeded");
+	});
+
+	it("exits 1 when --max-time expires on an unfinished toolUse turn", async () => {
+		const stderrLines: string[] = [];
+		const stdoutLines: string[] = [];
+		const committedStates: boolean[] = [];
+		const advisorTimeouts: number[] = [];
+		vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+			stderrLines.push(String(chunk));
+			return true;
+		}) as never);
+		vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown, cb?: (err?: Error | null) => void) => {
+			stdoutLines.push(String(chunk));
+			cb?.(null);
+			return true;
+		}) as never);
+
+		const toolUseAssistant: AssistantMessage = {
+			...assistant,
+			content: [
+				{ type: "text", text: "partial narration" },
+				{ type: "toolCall", id: "call-edit", name: "edit", arguments: { path: "a.ts" } },
+			],
+			stopReason: "toolUse",
+		};
+		const session = createPrintSession({
+			lastAssistant: toolUseAssistant,
+			onTextOutputCommitted: committed => committedStates.push(committed),
+			onAdvisorCatchup: timeoutMs => advisorTimeouts.push(timeoutMs),
+		});
+
+		const textExit = await runPrintMode(session, {
+			mode: "text",
+			messages: ["apply patch"],
+			deadline: Date.now() - 1,
+		});
+		expect(textExit).toBe(1);
+		expect(stderrLines.join("")).toContain("Deadline exceeded");
+		expect(stderrLines.join("")).toContain("--max-time");
+		expect(stdoutLines.join("")).not.toContain("partial narration");
+		expect(committedStates).toEqual([false]);
+		expect(advisorTimeouts).toEqual([PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS]);
+
+		stderrLines.length = 0;
+		advisorTimeouts.length = 0;
+		const jsonExit = await runPrintMode(session, {
+			mode: "json",
+			messages: ["apply patch"],
+			deadline: Date.now() - 1,
+		});
+		expect(jsonExit).toBe(1);
+		expect(stderrLines.join("")).toContain("Deadline exceeded");
+		expect(stderrLines.join("")).toContain("--max-time");
+		expect(advisorTimeouts).toEqual([PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS]);
+	});
+
+	it("keeps exit 0 for an unfinished toolUse turn while the deadline is still in the future", async () => {
+		const stderrLines: string[] = [];
+		vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+			stderrLines.push(String(chunk));
+			return true;
+		}) as never);
+
+		const toolUseAssistant: AssistantMessage = {
+			...assistant,
+			content: [{ type: "toolCall", id: "call-edit", name: "edit", arguments: { path: "a.ts" } }],
+			stopReason: "toolUse",
+		};
+		const exitCode = await runPrintMode(createPrintSession({ lastAssistant: toolUseAssistant }), {
+			mode: "text",
+			messages: ["apply patch"],
+			deadline: Date.now() + 60_000,
+		});
+		expect(exitCode).toBe(0);
+		expect(stderrLines.join("")).not.toContain("Deadline exceeded");
+	});
+
+	it("exits 1 when a live tool call is cut off by --max-time before a final reply", async () => {
+		const stderrLines: string[] = [];
+		const stdoutLines: string[] = [];
+		vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+			stderrLines.push(String(chunk));
+			return true;
+		}) as never);
+		vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown, cb?: (err?: Error | null) => void) => {
+			stdoutLines.push(String(chunk));
+			cb?.(null);
+			return true;
+		}) as never);
+
+		const hangSchema = type({});
+		const hangTool: AgentTool<typeof hangSchema, undefined> = {
+			name: "hang",
+			label: "Hang",
+			description: "Block until the run abort signal fires",
+			parameters: hangSchema,
+			async execute(_toolCallId, _params, signal) {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				if (signal?.aborted) resolve();
+				else signal?.addEventListener("abort", () => resolve(), { once: true });
+				await promise;
+				return { content: [{ type: "text", text: "interrupted" }], details: undefined };
+			},
+		};
+		const mock = createMockModel({
+			responses: [{ content: [{ type: "toolCall", name: "hang", arguments: {} }] }],
+		});
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("mock", "test-key");
+		const deadline = Date.now() + 400;
+		const session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: mock, systemPrompt: ["Test"], tools: [hangTool], messages: [] },
+				convertToLlm,
+				streamFn: mock.stream,
+				deadline,
+			}),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"todo.enabled": false,
+			}),
+			modelRegistry: new ModelRegistry(authStorage),
+			toolRegistry: new Map([[hangTool.name, hangTool]]),
+		});
+
+		let toolStarted = false;
+		let assistantStopReason: AssistantMessage["stopReason"] | undefined;
+		session.subscribe(event => {
+			if (event.type === "tool_execution_start") toolStarted = true;
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				assistantStopReason = event.message.stopReason;
+			}
+		});
+
+		try {
+			const exitCode = await runPrintMode(session, {
+				mode: "text",
+				messages: ["run the hanging tool"],
+				deadline,
+			});
+			expect(toolStarted).toBe(true);
+			expect(assistantStopReason).toBe("toolUse");
+			expect(mock.calls).toHaveLength(1);
+			expect(exitCode).toBe(1);
+			expect(stdoutLines.join("")).toBe("");
+			expect(stderrLines.join("")).toContain("Deadline exceeded");
+			expect(stderrLines.join("")).toContain("--max-time");
+		} finally {
+			await session.dispose();
+			authStorage.close();
+		}
 	});
 
 	it("settles cleanly on stdout EPIPE and skips subsequent writes to the broken pipe", async () => {

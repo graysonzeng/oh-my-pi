@@ -677,21 +677,21 @@ async function runPrintModeCore(
 		(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
 		!isSilentAbort(assistantMsg) &&
 		!signalTeardownActive();
-	// Narrow guard against silent 0-byte exit 0 when `--max-time` expires before
-	// the first assistant message is recorded: builtin-only runs, signal
-	// teardowns, and completed tool-only turns (`assistantMsg` present with
-	// `stopReason === "stop"`) keep their existing behavior.
+	// `--max-time` can expire before any assistant message is recorded, or after
+	// a tool-call turn (`stopReason === "toolUse"`) is truncated before a final
+	// reply. Builtin-only runs, signal teardowns, and completed tool-only turns
+	// (`stopReason === "stop"`) keep their existing behavior.
 	const deadlineExpiredWithoutResponse =
 		!strictMCPFailure &&
 		!costCapped &&
 		!asyncWaitExpired &&
 		admittedAgentTurn &&
 		!signalTeardownActive() &&
-		assistantMsg === undefined &&
+		(assistantMsg === undefined || assistantMsg.stopReason === "toolUse") &&
 		options.deadline !== undefined &&
 		Date.now() >= options.deadline;
 	if (deadlineExpiredWithoutResponse) {
-		writeStderrLine("Error: Deadline exceeded (--max-time reached before an assistant response was produced).");
+		writeStderrLine("Error: Deadline exceeded (--max-time reached before a final assistant response was produced).");
 	}
 
 	// In text mode, output the final response. A terminal failure prints only
