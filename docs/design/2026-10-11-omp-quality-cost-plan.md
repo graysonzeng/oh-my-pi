@@ -1,12 +1,13 @@
 # omp quality + time/cost plan (P0/P1/P2)
 
-Companion to `2026-10-11-model-routing-cost-latency.md`. Only numbers measured from one user's history
-(last 21 days, real projects, no `/tmp` benchmark sessions in window). Reproduce with
+Companion to `2026-10-11-model-routing-cost-latency.md`, which holds the current routing and the December tables.
+Sections 1, 2 and 7 record October 2026 and keep the model names of that time. Section 4 has December results.
+October numbers come from one user's history (21 days, real projects, no `/tmp` benchmark sessions in window). Reproduce with
 `scripts/model-routing-report.sh` (stats.db) and `scripts/model-routing-roles.py` (session jsonl).
 No paired A/B evidence exists (`paired_evidence_ready=false`); savings below are estimates, not measured wins.
 Docs origin: draft PR #42 (`docs/model-routing-cost-latency`) — referenced, not merged.
 
-## 1. Measurements
+## 1. Measurements (October 2026)
 
 ### Role split (subagent jsonl stem → `task` tool `details.progress[].agent`; all subagent cost mapped)
 | role | model | calls | model h | $ | errors | avg ctx K |
@@ -31,7 +32,7 @@ Main: gpt-6-astra $670 / 19 h (avg ctx ~160K). Advisor: $135 / 5.6 h.
 - Goal/acceptance: 21 `goal-continuation`, 38 `parent_integrate_decision` events; task result payloads were not
   persisted in `details.results` (empty), so per-task pass/fail could not be measured.
 
-## 2. Problems → root cause → fix (owners verified on `workflow`)
+## 2. Problems → root cause → fix (October 2026, owners verified on `workflow`)
 | # | Problem (evidence) | Root cause | Fix / owner |
 |---|---|---|---|
 | A | 57 auth/credit failures; 8/8 grok reviewer runs dead | single-provider role chains, no fallback when credits run out | Configure fallback chains in `modelRoles` (comma lists); `resolveRoleChain` expands each entry; `getRetryFallbackChains` derives runtime tails; route-unavailable in `src/latency/credential-route-unavailable.ts`. |
@@ -43,9 +44,9 @@ Main: gpt-6-astra $670 / 19 h (avg ctx ~160K). Advisor: $135 / 5.6 h.
 | G | Task outcome not measurable | results not persisted in `details.results` | Persist `finalStatus`/`status`/`exitCode`/`agent` on `async-result` jobs (`async-job-delivery.ts`); report via `src/stats/task-outcome.ts` + `scripts/model-routing-roles.py`. |
 
 ## 3. Routing + policy
-Orchestrate/design/plan/verify → gpt-6-astra:high (`default`, `slow`, `plan`); execute → grok-4.6 (`task`);
-scout/search/commit → deepseek-v4.1-flash (`smol`, `commit`); advisor → cheaper than default, with fallback.
-Escalate to top model on: ambiguity, 2+ failed edits on the same file, failing tests, design change. Verification never on `smol`.
+Current model per role: see "Routing policy" in the companion document. Rules that do not depend on model names:
+escalate on ambiguity, 2+ failed edits on the same file, failing tests or a design change; verification never on `smol`;
+long multi-step work never on Grok.
 
 ## 4. Phased rollout
 **P0 (config + reliability)**
@@ -62,6 +63,19 @@ Escalate to top model on: ambiguity, 2+ failed edits on the same file, failing t
 - E: edit-failure escalation after 2 fails on same file. *Accept:* subagent edit error rate <5% (baseline 10%).
 - G: persist task outcomes; report per-role success rate. *Accept:* report prints per-role success rate.
 - Guardrail: correction-like messages / error rate beyond baseline → revert the offending item.
+
+### Results, 2026-12-04 to 2026-12-25
+| Item | Target | Measured | Met? |
+|---|---|---|---|
+| B reviewer use | reviewer error rate <5% | 298 `reviewer` calls, 1 error | yes; calls per change-making session not measured |
+| C lookups on the top model | read+grep+glob −30% vs 2757 | 1945 (−29%) | just short; top-model main calls rose from 3103 to 5379, and lookups through `bash` are not counted |
+| D main context | avg <120K | 88–92K on Opus | yes |
+| D cache-read share | <60% | 29% | yes, but October recorded no cache-write cost |
+| F advisor cost | <7% | 0% (disabled) | yes |
+| E subagent `edit` errors | <5% | grok-4.7 17/129 (13%), gpt-6.1-sol 15/121 (12%), grok-4.6 14/31 (45%) | **no** |
+| G per-role success rate | report prints it | `task` 27/29, `subagent-sol` 11/11, `reviewer` 9/9, `sonic` 8/8 | yes |
+
+Item A was not re-measured by cause. Some `edit` errors come from a separate `edit` experiment run in this window.
 
 ## 5. Guardrail metrics (report every period; real vs bench separately)
 cost by role×model; cache-read share; avg main ctx; top-model lookup calls; edit error rate; errored/aborted calls by cause;
