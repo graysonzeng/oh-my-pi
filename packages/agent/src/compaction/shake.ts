@@ -102,7 +102,7 @@ export interface ShakeConfig {
 export const DEFAULT_SHAKE_CONFIG: ShakeConfig = {
 	protectTokens: 16_000,
 	minSavings: 4_000,
-	protectedTools: [...BASE_PROTECTED_TOOLS, isArtifactRecoveryToolResult],
+	protectedTools: [...BASE_PROTECTED_TOOLS, "read_omitted_content", isArtifactRecoveryToolResult],
 	fenceMinTokens: 400,
 };
 
@@ -115,7 +115,7 @@ export const DEFAULT_SHAKE_CONFIG: ShakeConfig = {
 export const AGGRESSIVE_SHAKE_CONFIG: ShakeConfig = {
 	protectTokens: 4_000,
 	minSavings: 0,
-	protectedTools: BASE_PROTECTED_TOOLS,
+	protectedTools: [...BASE_PROTECTED_TOOLS, "read_omitted_content"],
 	fenceMinTokens: 400,
 };
 

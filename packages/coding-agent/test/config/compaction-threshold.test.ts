@@ -13,11 +13,15 @@ import {
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgCompactionModelThresholds as modelThresholds } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import {
+	describeModelCompactionPoint,
 	resolveModelCompactionSettings as resolve,
 	setModelCompactionPoint as setPoint,
 } from "@oh-my-pi/pi-coding-agent/session/model-compaction-threshold";
 import { compactionThresholdSettings, createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { cfgTaskAgentCompactionThresholdOverrides as agentOverrides } from "@oh-my-pi/pi-coding-agent/task/settings";
+
+/** Workflow defaults compaction.thresholdPercent to a 60% soft cap; these cases pin upstream's unset percent. */
+const UPSTREAM_THRESHOLD_DEFAULTS = { "compaction.thresholdPercent": -1 } as const;
 
 const OVERRIDES = "task.agentCompactionThresholdOverrides";
 const tiers = { standard: 272_000, extended: 1_050_000 };
@@ -74,7 +78,7 @@ describe(OVERRIDES, () => {
 	});
 
 	it("rejects invalid set and override calls without changing the effective value", () => {
-		const settings = Settings.isolated();
+		const settings = Settings.isolated(UPSTREAM_THRESHOLD_DEFAULTS);
 		agentOverrides.override(settings, { scout: 90000 });
 		expect(() => agentOverrides.set(settings, { scout: "eighty" })).toThrow(`${OVERRIDES}.scout`);
 		expect(() => agentOverrides.override(settings, { scout: Number.NaN })).toThrow(`${OVERRIDES}.scout`);
@@ -105,11 +109,16 @@ describe("compaction.modelThresholds", () => {
 		expect(match("openrouter", "anthropic/sonnet")).toBe("openrouter/anthropic/*");
 		expect(match("openrouter", "google/gemini")).toBe("openrouter/*");
 		expect(match("anthropic", "opus")).toBeUndefined();
-		expect(() => modelThresholds.set(Settings.isolated(), { opus: 1000 })).toThrow('modelThresholds key "opus"');
+		expect(() => modelThresholds.set(Settings.isolated(UPSTREAM_THRESHOLD_DEFAULTS), { opus: 1000 })).toThrow(
+			'modelThresholds key "opus"',
+		);
 	});
 
 	it("lets a per-agent override outrank model entries without hiding them from that agent's children", () => {
-		const root = Settings.isolated({ "compaction.modelThresholds": { "deepseek/*": 90000 } });
+		const root = Settings.isolated({
+			...UPSTREAM_THRESHOLD_DEFAULTS,
+			"compaction.modelThresholds": { "deepseek/*": 90000 },
+		});
 		expect(resolve(root, deepseek)).toMatchObject({ baseWindowTokens: 90000 });
 		const agentPolicy = { thresholdPercent: 50, thresholdTokens: -1 };
 		const agent = createSubagentSettings(root, compactionThresholdSettings(agentPolicy));
@@ -131,6 +140,7 @@ describe("compaction.modelThresholds", () => {
 		];
 		for (const [policy, entry, expected] of cases) {
 			const settings = Settings.isolated({
+				...UPSTREAM_THRESHOLD_DEFAULTS,
 				...policy,
 				"compaction.modelThresholds": { "openai/gpt-5.6-terra": entry },
 			});
@@ -152,7 +162,7 @@ describe("compaction.modelThresholds", () => {
 	});
 
 	it("writes a point past the standard window only once confirmed, and rejects one past the largest window", () => {
-		const settings = Settings.isolated({ extendedContext: false });
+		const settings = Settings.isolated({ ...UPSTREAM_THRESHOLD_DEFAULTS, extendedContext: false });
 		const model = terra(272_000, { cost: { longContext: { inputThreshold: 272_000 } } });
 		const set = (input: string, confirmed?: boolean) => setPoint(settings, model, input, { tiers, confirmed });
 		// The warning says when input reaches the premium tier.
@@ -181,12 +191,29 @@ describe("compaction.modelThresholds", () => {
 		expect(resolve(settings, model)).toMatchObject({ thresholdTokens: 272_000 });
 		expect(() => set("f1050k", true)).toThrow();
 
-		const extended = Settings.isolated({ extendedContext: true });
+		const extended = Settings.isolated({ ...UPSTREAM_THRESHOLD_DEFAULTS, extendedContext: true });
 		expect(setPoint(extended, terra(1_050_000), "400k", { tiers })).toMatchObject({ kind: "saved", entry: 400_000 });
 	});
 
+	it("shows a fixed trigger at or past the usable window as capped at the window less its reserve", () => {
+		// A provider capping the window below the configured trigger (Factory serves Kimi K3 with 196,608).
+		const capped = { provider: "factory-droid", id: "kimi-k3", contextWindow: 196_608 } as Model;
+		const global = Settings.isolated({ ...UPSTREAM_THRESHOLD_DEFAULTS, "compaction.thresholdTokens": 300_000 });
+		const point = describeModelCompactionPoint(global, capped);
+		expect(point).toMatchObject({ tokens: 167_117, source: "global" });
+		expect(point.basis).toContain("capped by window");
+		const wide = { provider: "anthropic", id: "claude-opus-5-5", contextWindow: 1_000_000 } as Model;
+		expect(describeModelCompactionPoint(global, wide)).toMatchObject({ tokens: 300_000, basis: "fixed" });
+		// Workflow clamps fixed triggers to the usable window (window − reserve): one token below
+		// that is still the user's exact trigger; one token below the raw window is capped.
+		const justBelow = Settings.isolated({ ...UPSTREAM_THRESHOLD_DEFAULTS, "compaction.thresholdTokens": 167_116 });
+		expect(describeModelCompactionPoint(justBelow, capped)).toMatchObject({ tokens: 167_116, basis: "fixed" });
+		const belowRaw = Settings.isolated({ ...UPSTREAM_THRESHOLD_DEFAULTS, "compaction.thresholdTokens": 196_607 });
+		expect(describeModelCompactionPoint(belowRaw, capped)).toMatchObject({ tokens: 167_117 });
+	});
+
 	it("plans and saves a reset as the prefix entry the model falls back to", () => {
-		const settings = Settings.isolated({ extendedContext: false });
+		const settings = Settings.isolated({ ...UPSTREAM_THRESHOLD_DEFAULTS, extendedContext: false });
 		modelThresholds.set(settings, { "openai/*": "f100000", "openai/gpt-5.6-terra": 400_000 });
 		const model = terra(1_050_000);
 		const trigger = { kind: "fixed", tokens: 100_000 };

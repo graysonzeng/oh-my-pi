@@ -996,6 +996,64 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("gw", "acme/chat-only")).toBeUndefined();
 	});
 
+	test("logs refused optional local probes at debug without hiding discovery failures", async () => {
+		using _lmStudio = withEnv("LM_STUDIO_BASE_URL", undefined);
+		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const registry = newRegistry(async input => {
+			const port = new URL(String(input)).port;
+			if (port === "11434") throw Object.assign(new TypeError("Unable to connect"), { code: "ConnectionRefused" });
+			if (port === "1234") throw new Error("connect ECONNREFUSED 127.0.0.1:1234");
+			throw new TypeError("fetch failed", { cause: Object.assign(new Error(), { code: "ECONNREFUSED" }) });
+		});
+		const providers = ["ollama", "lm-studio", "llama.cpp"];
+		await registry.refreshDiscoverableProviders(providers, "online");
+		for (const provider of providers) {
+			expect(registry.getProviderDiscoveryState(provider)?.status).toBe("unavailable");
+			expect(debug).toHaveBeenCalledWith(
+				"model discovery failed for provider",
+				expect.objectContaining({ provider }),
+			);
+		}
+		expect(warn).not.toHaveBeenCalledWith("model discovery failed for provider", expect.anything());
+	});
+
+	test("warns on refused configured endpoints, even when the endpoint is local", async () => {
+		using _ollama = withEnv("OLLAMA_BASE_URL", "http://ollama.example:11434");
+		using _lmStudio = withEnv("LM_STUDIO_BASE_URL", "http://127.0.0.1:1234/v1");
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const registry = newRegistry(async () => {
+			throw new Error("connect ECONNREFUSED");
+		});
+		const providers = ["ollama", "lm-studio"];
+		await registry.refreshDiscoverableProviders(providers, "online");
+		for (const provider of providers) {
+			expect(warn).toHaveBeenCalledWith(
+				"model discovery failed for provider",
+				expect.objectContaining({ provider }),
+			);
+		}
+		expect(registry.drainConfigWarnings()).toHaveLength(2);
+	});
+
+	test("a refused probe does not suppress a later warning with the same message and a different code", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		let code = "ECONNREFUSED";
+		const registry = newRegistry(async () => {
+			throw Object.assign(new TypeError("Unable to connect"), { code });
+		});
+		await registry.refreshProvider("ollama", "online");
+		expect(warn).not.toHaveBeenCalled();
+		code = "ETIMEDOUT";
+		await registry.refreshProvider("ollama", "online");
+		await registry.refreshProvider("ollama", "online");
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn).toHaveBeenCalledWith(
+			"model discovery failed for provider",
+			expect.objectContaining({ provider: "ollama" }),
+		);
+	});
+
 	test.each([
 		[undefined, "ollama.lan:12345", "http://ollama.lan:12345"],
 		["http://omp-ollama.example:2222", "ollama-host.example:3333", "http://omp-ollama.example:2222"],
@@ -2991,6 +3049,39 @@ describe("ModelRegistry runtime discovery", () => {
 		for (const [row, expected] of cases) {
 			expect(registry.find("gw", String(row.id))).toMatchObject({ id: row.id, ...expected });
 		}
+	});
+
+	test("proxy discovery prefers the configured reference provider for thin model payloads", async () => {
+		writeRawModelsJson({
+			gateway: {
+				baseUrl: "http://127.0.0.1:9996",
+				auth: "none",
+				referenceProvider: "openai-codex",
+				discovery: { type: "proxy" },
+			},
+		});
+		const registry = newRegistry(async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:9996/v1/models") {
+				return Response.json({
+					data: [
+						{
+							id: "gpt-5.6-sol",
+							object: "model",
+							owned_by: "gateway",
+							context_length: null,
+							supported_endpoint_types: null,
+						},
+					],
+				});
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		});
+		await registry.refresh();
+		const model = registry.find("gateway", "gpt-5.6-sol");
+
+		expect(model?.contextWindow).toBe(372_000);
+		expect(model?.maxTokens).toBe(128_000);
 	});
 
 	test("proxy discovery adopts the ladder its /v1/models rows advertise and sends it as reasoning_effort", async () => {

@@ -37,6 +37,9 @@ import type {
 	ResetCreditAccountStatus,
 	ResetCreditRedeemOutcome,
 	ResetsApi,
+	ResolvedApiKey,
+	RotateCredentialOptions,
+	SelectedCredentialRoute,
 	SessionRestrictionLease,
 	SessionsApi,
 	StoredOAuthRefreshOptions,
@@ -273,6 +276,12 @@ class RemoteKeys
 	}
 	keyless(provider: string): boolean {
 		return this.#availability.of(provider).keyless;
+	}
+	get overrideEpoch(): number {
+		return this.#remote.callSync("keys.overrideEpoch");
+	}
+	selectedRoute(provider: string, options?: { sessionId?: string | null }): SelectedCredentialRoute | undefined {
+		return this.#remote.callSync("keys.selectedRoute", provider, options);
 	}
 	setRuntime(provider: string, apiKey: string): void {
 		this.invalidate();

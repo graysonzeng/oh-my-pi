@@ -37,7 +37,11 @@ describe("advisor auto thinking level", () => {
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 			...(streamFn ? { streamFn } : {}),
 		});
-		const settings = Settings.isolated({ "compaction.enabled": false, ...settingsOverrides });
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"advisor.allowSameModel": true,
+			...settingsOverrides,
+		});
 		settings.setModelRole("advisor", `${model.provider}/${model.id}:${AUTO_THINKING}`);
 		session = new AgentSession({
 			agent,

@@ -26,7 +26,7 @@ it("get_state reports an advisor that settings turn on by default, and follows /
 		expect(on.advisorEnabled).toBe(true);
 		expect(on.advisors).toMatchObject([{ status: "running" }]);
 		// Only provider and id: transport fields such as credential headers stay off the wire.
-		expect(on.advisors[0]?.model).toEqual({ provider: "anthropic", id: "claude-sonnet-4-5" });
+		expect(on.advisors[0]?.model).toEqual({ provider: "anthropic", id: "claude-opus-4-5" });
 
 		await client.promptAndWait("/advisor off");
 		expect(await client.getState()).toMatchObject({ advisorEnabled: false, advisors: [] });

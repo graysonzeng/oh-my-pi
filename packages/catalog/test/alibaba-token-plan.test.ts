@@ -81,7 +81,7 @@ describe("QwenCloud Token Plan provider", () => {
 		for (const id of ["deepseek-v4-flash", "deepseek-v4-flash-0731", "deepseek-v4-pro-0813"]) {
 			expect(models.get(id)).toMatchObject({
 				reasoning: true,
-				thinking: { mode: "effort", efforts: ["high", "max"] },
+				thinking: { mode: "effort", efforts: ["low", "high", "max"] },
 			});
 		}
 		expect(models.get("qwen3.7-plus")).toMatchObject({ provider: "alibaba-token-plan", name: "Qwen3.7 Plus" });

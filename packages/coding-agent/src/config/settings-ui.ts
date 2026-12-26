@@ -24,6 +24,7 @@ import { cfgLspLocalBinaries, cfgLspProjectConfig, cfgLspWorkspaceDiagnostics } 
 import { cfgToolsTextToolCalls } from "../session/context-settings";
 import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
+import { cfgConsultEnabled, cfgGoalHostGateEnabled } from "./workflow-settings";
 
 /** Condition over the global settings; hidden (false) until they are initialized. */
 function whenSettings(test: (settings: Settings) => boolean): () => boolean {
@@ -57,6 +58,8 @@ const CONDITIONS: Record<string, () => boolean> = {
 	lspWorkspaceDiagnosticsNotProject: whenSettings(s => cfgLspWorkspaceDiagnostics.provenance(s) !== "project"),
 	// Off, nothing calls Spotlight, so the panel does not show it as a choice either.
 	spotlightEnabled: whenSettings(s => cfgSpotlightExperimentEnabled.get(s)),
+	consultEnabled: whenSettings(s => cfgConsultEnabled.get(s) === true),
+	goalHostGateEnabled: whenSettings(s => cfgGoalHostGateEnabled.get(s) === true),
 };
 
 /** Resolves a {@link SubmenuOption.condition} name; an unknown name holds. */

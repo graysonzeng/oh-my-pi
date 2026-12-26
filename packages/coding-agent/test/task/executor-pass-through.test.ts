@@ -42,7 +42,7 @@ import { cfgSpotlightExperimentEnabled } from "@oh-my-pi/pi-coding-agent/spotlig
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
-import { effortCeilingFor } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { AUTO_THINKING, effortCeilingFor } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { __saveDirsForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { manyToolName } from "../fixtures/many-tools-mcp";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -251,8 +251,9 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		};
 
 		// The ceiling rides into the session so retry-fallback recovery can re-clamp after model swaps.
-		expect(await resolve(sol(), "", { effort: "hi" }, "low")).toEqual([ThinkingLevel.Low, Effort.Low]);
-		expect((await resolve(sol(), "", { effort: "hi" }))[0]).toBe(ThinkingLevel.Max);
+		expect(await resolve(sol(), "", { effort: Effort.High }, "low")).toEqual([ThinkingLevel.Low, Effort.Low]);
+		expect((await resolve(sol(), "", { effort: Effort.Max }))[0]).toBe(ThinkingLevel.Max);
+		expect((await resolve(sol(), "", { effort: Effort.High }))[0]).toBe(ThinkingLevel.High);
 		expect((await resolve(sonnet(), ":high", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.High);
 		expect((await resolve(sonnet(), "", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.Low);
 	});
@@ -265,7 +266,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 				agent: { ...taskAgent, model: ["@task"] },
 				settings,
 				modelRegistry: fakeModelRegistry(model),
-				effort: "hi",
+				effort: Effort.High,
 			});
 			return forwarded;
 		};
@@ -299,7 +300,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		const result = await runSubprocess(
 			executorOptions({
 				agent: { ...taskAgent, model: ["@task"] },
-				effort: "hi",
+				effort: Effort.High,
 				settings,
 				modelRegistry: fakeModelRegistry(model),
 			}),
@@ -310,6 +311,133 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 			"mock/mock-high-only has no supported thinking effort at or below task.maxEffort=low",
 		);
 		expect(spy).not.toHaveBeenCalled();
+	});
+
+	it("caps caller-requested effort at an agent-specific ceiling", async () => {
+		const model = sol();
+		const settings = Settings.isolated();
+		settings.setModelRole("task", selectorOf(model));
+		const { result, forwarded } = await spawnWith({
+			agent: { ...taskAgent, name: "reviewer", model: ["@task"], maxEffort: Effort.XHigh },
+			effort: Effort.Max,
+			settings,
+			modelRegistry: fakeModelRegistry(model),
+		});
+		expect(result.exitCode).toBe(0);
+		expect(forwarded?.thinkingLevel).toBe(ThinkingLevel.XHigh);
+		expect(effortCeilingFor(forwarded?.thinkingLevelCeiling, model)).toBe(Effort.XHigh);
+	});
+
+	it("runs a mandatory max-only model at max despite lower task and agent ceilings", async () => {
+		const model = {
+			...sol(),
+			id: "deepseek-v4-flash",
+			provider: "mock",
+			thinking: { mode: "effort", efforts: [Effort.Max], defaultLevel: Effort.Max, requiresEffort: true },
+		} as Model;
+		const settings = Settings.isolated({ "task.maxEffort": "low" });
+		settings.setModelRole("task", `${selectorOf(model)}:max`);
+		const { result, forwarded } = await spawnWith({
+			agent: { ...taskAgent, name: "scout", model: ["@task"], maxEffort: Effort.Medium },
+			effort: Effort.Low,
+			settings,
+			modelRegistry: fakeModelRegistry(model),
+		});
+		expect(result.exitCode).toBe(0);
+		expect(forwarded?.thinkingLevel).toBe(ThinkingLevel.Max);
+		expect(effortCeilingFor(forwarded?.thinkingLevelCeiling, model)).toBe(Effort.Low);
+	});
+
+	it("forces a concrete low agent selector to max on a mandatory max-only model", async () => {
+		const model = {
+			...sol(),
+			id: "deepseek-v4-flash",
+			provider: "mock",
+			thinking: { mode: "effort", efforts: [Effort.Max], defaultLevel: Effort.Max, requiresEffort: true },
+		} as Model;
+		const settings = Settings.isolated();
+		settings.setModelRole("task", selectorOf(model));
+		const { result, forwarded } = await spawnWith({
+			agent: {
+				...taskAgent,
+				name: "scout",
+				model: ["@task"],
+				thinkingLevel: ThinkingLevel.Low,
+				maxEffort: Effort.Medium,
+			},
+			settings,
+			modelRegistry: fakeModelRegistry(model),
+		});
+		expect(result.exitCode).toBe(0);
+		expect(forwarded?.thinkingLevel).toBe(ThinkingLevel.Max);
+		expect(forwarded?.thinkingLevelCeiling).toBe(Effort.Medium);
+	});
+
+	it("rejects an initial model whose effort floor exceeds an agent ceiling", async () => {
+		const model = {
+			...sol(),
+			id: "mock-max-only",
+			provider: "mock",
+			thinking: { mode: "effort", efforts: [Effort.Max] },
+		} as Model;
+		const settings = Settings.isolated();
+		settings.setModelRole("task", `${selectorOf(model)}:max`);
+		const spy = vi.spyOn(sdkModule, "createAgentSession");
+		const result = await runSubprocess(
+			executorOptions({
+				agent: {
+					...taskAgent,
+					name: "reviewer",
+					model: ["@task"],
+					thinkingLevel: ThinkingLevel.Medium,
+					maxEffort: Effort.XHigh,
+				},
+				settings,
+				modelRegistry: fakeModelRegistry(model),
+			}),
+		);
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain(
+			"mock/mock-max-only has no supported thinking effort at or below agent reviewer maxEffort=xhigh",
+		);
+		expect(spy).not.toHaveBeenCalled();
+	});
+
+	it.each([undefined, AUTO_THINKING])(
+		"defaults omitted caller effort with agent selector %s to high",
+		async thinkingLevel => {
+			const model = sol();
+			const settings = Settings.isolated();
+			settings.setModelRole("task", selectorOf(model));
+			const { result, forwarded } = await spawnWith({
+				agent: { ...taskAgent, model: ["@task"] },
+				settings,
+				modelRegistry: fakeModelRegistry(model),
+				thinkingLevel,
+			});
+			expect(result.exitCode).toBe(0);
+			expect(forwarded?.thinkingLevel).toBe(ThinkingLevel.High);
+		},
+	);
+
+	it("caps an explicit model suffix when an agent omits caller effort", async () => {
+		const model = sol();
+		const settings = Settings.isolated();
+		settings.setModelRole("task", `${selectorOf(model)}:max`);
+		const { result, forwarded } = await spawnWith({
+			agent: {
+				...taskAgent,
+				name: "reviewer",
+				model: ["@task"],
+				thinkingLevel: ThinkingLevel.Medium,
+				maxEffort: Effort.XHigh,
+			},
+			settings,
+			modelRegistry: fakeModelRegistry(model),
+		});
+		expect(result.exitCode).toBe(0);
+		expect(forwarded?.thinkingLevel).toBe(ThinkingLevel.XHigh);
+		expect(effortCeilingFor(forwarded?.thinkingLevelCeiling, model)).toBe(Effort.XHigh);
 	});
 
 	it("persists an explicit role from a caller model override", async () => {

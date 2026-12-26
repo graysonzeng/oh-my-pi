@@ -14,6 +14,7 @@ import { hasModelScopedEffortLadder, resolveModelPolicy } from "@oh-my-pi/pi-cat
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	getBundledModelReferenceIndex,
+	getBundledProviderModelReferenceIndex,
 	inheritReferenceInput,
 	inheritReferenceThinking,
 	resolveModelReference,
@@ -212,6 +213,7 @@ export interface DiscoveryProviderConfig {
 	headers?: Record<string, string>;
 	compat?: ModelSpec<Api>["compat"];
 	remoteCompaction?: RemoteCompactionConfig<Api>;
+	referenceProvider?: string;
 	discovery: ProviderDiscovery;
 	/** Explicit endpoint type; otherwise `discovery.type` may imply one. */
 	type?: string;
@@ -1582,6 +1584,7 @@ export async function discoverProxyModels(
 		baseHeaders,
 		attempt,
 	);
+	const preferredReferences = getBundledProviderModelReferenceIndex(providerConfig.referenceProvider);
 	const items = payload.data ?? [];
 	const discovered: Model<Api>[] = [];
 	for (const item of items) {
@@ -1595,7 +1598,9 @@ export async function discoverProxyModels(
 				: providerConfig.api;
 		if (!api) continue;
 		const isAnthropic = api === "anthropic-messages";
-		const reference = resolveModelReference(id, getBundledModelReferenceIndex());
+		const reference =
+			(preferredReferences ? resolveModelReference(id, preferredReferences) : undefined) ??
+			resolveModelReference(id, getBundledModelReferenceIndex());
 		// Effort support is a host contract, so only a same-provider reference lends it.
 		const referenceEffortSupport =
 			reference?.provider === providerConfig.provider &&

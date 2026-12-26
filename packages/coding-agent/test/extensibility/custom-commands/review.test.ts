@@ -103,6 +103,19 @@ async function withGithubCache<T>(token: string, run: () => Promise<T>): Promise
 	}
 }
 
+function makeManyFileDiff(fileCount: number): string {
+	return Array.from(
+		{ length: fileCount },
+		(_, idx) => `diff --git a/src/pr-${idx}.ts b/src/pr-${idx}.ts
+--- a/src/pr-${idx}.ts
++++ b/src/pr-${idx}.ts
+@@ -1 +1 @@
+-export const pr${idx} = false;
++export const pr${idx} = true;
+`,
+	).join("\n");
+}
+
 describe("ReviewCommand", () => {
 	let tmpDir: string;
 	let retainGeneration!: Mock<typeof gh.retainPrDiffGeneration>;
@@ -137,6 +150,7 @@ describe("ReviewCommand", () => {
 			editorValue?: string;
 			sessionEntries?: readonly SessionEntry[];
 			branchEntries?: readonly SessionEntry[];
+			onSaveArtifact?: (content: string, toolType: string) => void;
 		} = {},
 	) {
 		const selectResults = [...(options.selectResults ?? [])];
@@ -150,6 +164,10 @@ describe("ReviewCommand", () => {
 				getEntries: () => options.sessionEntries ?? [],
 				getBranch: () => options.branchEntries ?? options.sessionEntries ?? [],
 				getCwd: () => options.cwd,
+				saveArtifact: async (content: string, toolType: string) => {
+					options.onSaveArtifact?.(content, toolType);
+					return "review-evidence";
+				},
 			},
 			ui: {
 				select: async (title: string, choices: string[]) => {
@@ -175,6 +193,14 @@ describe("ReviewCommand", () => {
 		return { result, selects, notices, editors, menu };
 	}
 
+	it("renders custom review instructions through the reviewer task prompt when no diff is available", async () => {
+		const { result } = await review([], { editorValue: "Check authentication boundaries" });
+		expect(result).toBeDefined();
+		expect(result!).toContain("Check authentication boundaries");
+		expect(result!).toContain('Use `effort: "high"`');
+		expect(result!).toContain("no automatic effort escalation");
+	});
+
 	it("uses prompt-style input for custom review instructions and skips blank ones", async () => {
 		const { result, editors } = await review([], { editorValue: "Check authentication boundaries" });
 		expect(editors).toEqual([
@@ -192,10 +218,30 @@ describe("ReviewCommand", () => {
 
 	it("uses the JJ diff for uncommitted and custom review prompts", async () => {
 		const { uncommittedDiff, requireGit } = mockJj();
-		const uncommitted = (await review([], { selectResults: [UNCOMMITTED] })).result!;
+		let savedArtifact: { content: string; toolType: string } | undefined;
+		const uncommitted = (
+			await review([], {
+				selectResults: [UNCOMMITTED],
+				onSaveArtifact: (content, toolType) => {
+					savedArtifact = { content, toolType };
+				},
+			})
+		).result!;
 		expect(uncommitted).toContain("src/workspace.ts");
 		expect(uncommitted).toContain("+1/-1");
-		expect(uncommitted).toContain("MAY read full file context as needed via `read`");
+		expect(uncommitted).toContain(
+			"Focus ONLY on assigned files, plus direct producer/consumer or dispatch call sites required to prove a finding",
+		);
+		expect(uncommitted).toContain(
+			`Snapshot ID: \`sha256:${new Bun.CryptoHasher("sha256").update(SAMPLE_JJ_DIFF).digest("hex")}\``,
+		);
+		expect(uncommitted).toContain('Every reviewer task SHOULD use `effort: "high"`');
+		expect(uncommitted).toContain("no automatic effort escalation");
+		expect(uncommitted).toContain(
+			"Put the snapshot ID, captured diff reference, manifest, and instructions in `context` once",
+		);
+		expect(uncommitted).toContain("Captured full diff: `local://review-evidence.log`");
+		expect(savedArtifact).toEqual({ content: SAMPLE_JJ_DIFF, toolType: "review-diff" });
 		expect(uncommittedDiff).toHaveBeenCalledWith([]);
 		const custom = (await review([], { editorValue: "Check workspace state transitions" })).result!;
 		expect(custom).toContain("Check workspace state transitions");
@@ -231,6 +277,33 @@ describe("ReviewCommand", () => {
 		const diffSpy = mockPrDiff();
 		expect(await command(tmpDir).execute([url], HEADLESS)).toContain("PR owner/repo#123");
 		expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 123 });
+	});
+
+	it("prevents local file reads for PR URL reviews", async () => {
+		mockPrDiff();
+		const result = await command(tmpDir).execute(["https://github.com/owner/repo/pull/123"], HEADLESS);
+		expect(result).toBeDefined();
+		expect(result!).toContain("MUST NOT read local workspace files for PR file context");
+		expect(result!).toContain("`pr://owner/repo/123/diff/all?at=1`");
+		expect(result!).toContain("the exact Diff URL in the Changed Files table");
+		expect(result!).not.toContain("MAY read full file context as needed via `read`");
+	});
+
+	it("uses one frozen artifact for omitted large PR diffs", async () => {
+		const largeDiff = makeManyFileDiff(21);
+		let savedArtifact: { content: string; toolType: string } | undefined;
+		mockPrDiff(largeDiff);
+		const { result } = await review(["https://github.com/owner/repo/pull/123"], {
+			onSaveArtifact: (content, toolType) => {
+				savedArtifact = { content, toolType };
+			},
+		});
+		expect(result).toBeDefined();
+		expect(result!).toContain("Captured full diff: `local://review-evidence.log`");
+		expect(result!).toContain("MUST read the full captured diff from `local://review-evidence.log`");
+		expect(result!).toContain("Spawn exactly **3 reviewer agents** in parallel");
+		expect(result!).toContain("Every file belongs to exactly one task");
+		expect(savedArtifact).toEqual({ content: largeDiff, toolType: "review-diff" });
 	});
 
 	it("rejects unsupported PR-like URL formats as normal instructions", async () => {

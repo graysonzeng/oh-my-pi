@@ -11,6 +11,9 @@ model: {{ model | tojson }}
 {% if thinkingLevel %}
 thinking-level: {{ thinkingLevel | tojson }}
 {% endif %}
+{% if maxEffort %}
+max-effort: {{ maxEffort | tojson }}
+{% endif %}
 {% if blocking %}
 blocking: true
 {% endif %}
@@ -19,6 +22,9 @@ prewalk: {{ prewalk | tojson }}
 {% endif %}
 {% if advisor %}
 advisor: {{ advisor | tojson }}
+{% endif %}
+{% if autoloadSkills %}
+autoloadSkills: {{ autoloadSkills | tojson }}
 {% endif %}
 ---
 {{body}}

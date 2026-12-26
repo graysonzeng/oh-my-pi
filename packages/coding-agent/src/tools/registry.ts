@@ -1,7 +1,21 @@
-import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type {
+	AgentMessage,
+	AgentOptions,
+	AgentTelemetryConfig,
+	AgentTool,
+	AgentToolContext,
+} from "@oh-my-pi/pi-agent-core";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ToolConversationState } from "./tool-state";
-import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
+import type {
+	FetchImpl,
+	ImageContent,
+	Message,
+	Model,
+	ServiceTierByFamily,
+	TextContent,
+	ToolChoice,
+} from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { NamedSecretEntry } from "../secrets/obfuscator";
 import type { AsyncJobManagerApi } from "../async/job-manager";
@@ -41,7 +55,7 @@ import type { AsyncNotifyEntry, AsyncNotifySource } from "../session/async-notif
 import type { ClientBridge } from "../session/client-bridge";
 import type { CostGateApi } from "../session/cost-gate";
 import type { CustomMessage } from "../session/messages";
-import type { UsageStatistics } from "../session/session-entries";
+import type { SessionEntry, UsageStatistics } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import { TaskTool } from "../task";
@@ -74,6 +88,21 @@ import { ManageSkillTool } from "./manage-skill";
 import { MemoryEditTool } from "./memory-edit";
 import { MemoryRecallTool } from "./memory-recall";
 import { MemoryReflectTool } from "./memory-reflect";
+import { CodeIntelTool } from "./code-intel";
+import { ConsultTool } from "./consult";
+import { ReadOmittedContentTool } from "./read-omitted-content";
+import { SessionSearchTool } from "./session-search";
+import { WorkflowTool } from "../workflow/workflow-tool";
+import { createEngineFromSessionSettings } from "../workflow/session-engine";
+import { applyWorkflowTransformTools, wrapAgentToolWithWorkflowAliases } from "./workflow-alias-wrap";
+import type { WorkflowAttemptEvidence, WorkflowToolOptimization } from "./workflow-session-fields";
+import type { ConsultUsage } from "./consult-state";
+import { isConsultActivationAllowed } from "./consult-model";
+import type { LatencyArmId, LatencyArmSnapshotV1 } from "../latency/arms";
+import type { LineageContext } from "../session/session-lineage";
+import type { NestedToolScheduler } from "../eval/js/nested-scheduler";
+import type { SecretObfuscator } from "../secrets/obfuscator";
+import { cfgCodeIntelEnabled, cfgConsultEnabled, cfgWorkflowEnabled } from "../config/workflow-settings";
 import { MemoryRetainTool } from "./memory-retain";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
@@ -173,6 +202,11 @@ export interface FileChangeReport {
 }
 
 /** Session context for tool factories */
+/** Nested eval-bridge tool lifecycle events fanned out to session subscribers. */
+export type NestedToolExecutionEvent =
+	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: unknown; intent?: string }
+	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: unknown; isError?: boolean };
+
 export interface ToolSession {
 	/** Current working directory */
 	cwd: string;
@@ -635,6 +669,54 @@ export interface ToolSession {
 		absolutePath: string,
 		kind: "video" | "audio",
 	) => Promise<{ url: string; filePath: string } | undefined>;
+	/** Workflow-only normalized path guard installed for scoped write stages. */
+	workflowWritePolicy?: { repoRoot: string; forbiddenPaths: string[] };
+	/** Workflow-only command allowlist installed for scoped write stages. */
+	workflowCommandPolicy?: { allowedCommands: string[] };
+	/** Workflow per-model tool optimization installed for scoped stages. */
+	workflowToolOptimization?: WorkflowToolOptimization;
+	/** Attempt-level workflow evidence. */
+	workflowAttemptEvidence?: WorkflowAttemptEvidence;
+	/** Top-level vs nested session. Nested clones (e.g. `/tan`) stay `sub` even at taskDepth 0. */
+	agentKind?: "main" | "sub";
+	/** Session-scoped lineage context (current file + ordered ancestor roots). */
+	getLineageContext?: () => Promise<LineageContext>;
+	/** Names currently authorized for invocation through the eval bridge. */
+	getEvalBridgeToolNames?: () => readonly string[];
+	/** Direct partition of the active Code Mode / PTC surface; undefined when inactive. */
+	getCodeModeDirectToolNames?: () => readonly string[] | undefined;
+	/** Nested eval-bridge exclusive/shared scheduler. */
+	getNestedToolScheduler?: () => NestedToolScheduler | undefined;
+	/** Fan out nested eval-bridge tool lifecycle to session subscribers. */
+	emitNestedToolExecution?: (event: NestedToolExecutionEvent) => void | Promise<void>;
+	/** Resolve an artifact body from the current session (including in-memory artifacts). */
+	getArtifactContent?: (id: string) => Promise<string | null>;
+	/** Session-scoped `/consult <model>` override; wins over `consult.model`. */
+	getConsultModelOverride?: () => string | undefined;
+	/** Live system prompt + messages for consult oneshot input. */
+	snapshotConsultContext?: () => { systemPrompt: string[]; messages: AgentMessage[] };
+	/** Session secret obfuscator for cross-model consult redaction. */
+	getSecretObfuscator?: () => SecretObfuscator | undefined;
+	/** Per-session consult quota counters; turn is reset on primary turn_start. */
+	consultUsage?: ConsultUsage;
+	/** Session-frozen latency arm lookup; lightweight test sessions may omit it. */
+	isLatencyArmEnabled?: (arm: LatencyArmId) => boolean;
+	/** Session-frozen latency arm snapshot (attribution for rollout decisions); test sessions may omit it. */
+	getLatencyArmSnapshot?: () => LatencyArmSnapshotV1;
+	/** Record that a latency arm actually engaged (treatment receipt for causal rollback). */
+	markLatencyArmFired?: (arm: LatencyArmId) => void;
+	/** Arms that actually engaged during this run; test sessions may omit it. */
+	getFiredLatencyArms?: () => LatencyArmId[];
+	/** Drop the frozen snapshot so later lookups re-read live settings (rollback invalidation). */
+	invalidateLatencyArmSnapshot?: () => void;
+	/** Record that A1 getBranch threw; consumed as dshGetBranchError at session-end. */
+	recordDshGetBranchError?: () => void;
+	/** Structured-compaction recovery access (read_omitted_content). */
+	readOmittedContent?: {
+		authorized: () => boolean;
+		entries: () => readonly SessionEntry[] | undefined;
+		fits: (content: readonly (TextContent | ImageContent)[]) => boolean;
+	};
 }
 
 export type ToolFactory = (session: ToolSession) => Tool | null | Promise<Tool | null>;
@@ -645,6 +727,7 @@ export type ToolFactory = (session: ToolSession) => Tool | null | Promise<Tool |
  */
 export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	read: s => new ReadTool(s),
+	read_omitted_content: s => (s.readOmittedContent ? new ReadOmittedContentTool(s) : null),
 	security_scan: s => new SecurityScanTool(s),
 	bash: s => new BashTool(s),
 	edit: s => new EditTool(s),
@@ -659,6 +742,8 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	grep: s => new GrepTool(s),
 	find: s => new FindTool(s),
 	lsp: LspTool.createIf,
+	code_intel: CodeIntelTool.createIf,
+	consult: s => new ConsultTool(s),
 	checkpoint: CheckpointTool.createIf,
 	rewind: RewindTool.createIf,
 	context_notes: ContextNotesTool.createIf,
@@ -674,6 +759,11 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	reflect: MemoryReflectTool.createIf,
 	learn: LearnTool.createIf,
 	manage_skill: ManageSkillTool.createIf,
+	workflow: session => {
+		if (cfgWorkflowEnabled.get(session.settings) === false) return null;
+		return new WorkflowTool(session, s => createEngineFromSessionSettings(s));
+	},
+	session_search: SessionSearchTool.createIf,
 };
 
 export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
@@ -815,6 +905,13 @@ async function buildBuiltinToolPlan(
 			requestedTools.push("ast_grep");
 		}
 		if (
+			requestedTools.includes("grep") &&
+			!requestedTools.includes("code_intel") &&
+			cfgCodeIntelEnabled.get(session.settings) !== false
+		) {
+			requestedTools.push("code_intel");
+		}
+		if (
 			requestedTools.includes("edit") &&
 			!requestedTools.includes("ast_edit") &&
 			cfgAstEditEnabled.get(session.settings)
@@ -861,6 +958,7 @@ async function buildBuiltinToolPlan(
 			return goalState === undefined || goalState.enabled === true || goalState.goal.status === "dropped";
 		}
 		if (name === "lsp") return enableLsp && cfgLspEnabled.get(session.settings);
+		if (name === "code_intel") return cfgCodeIntelEnabled.get(session.settings) !== false;
 		// Without an edit tool, bash is the remaining way to modify existing files.
 		if (name === "edit") return !editDisabled;
 		if (name === "bash") return editDisabled || cfgBashEnabled.get(session.settings);
@@ -875,6 +973,13 @@ async function buildBuiltinToolPlan(
 		if (name === "gitlab") return cfgGitlabEnabled.get(session.settings);
 		if (name === "ast_grep") return cfgAstGrepEnabled.get(session.settings);
 		if (name === "ast_edit") return cfgAstEditEnabled.get(session.settings);
+		if (name === "consult")
+			return (
+				cfgConsultEnabled.get(session.settings) &&
+				(session.taskDepth ?? 0) === 0 &&
+				session.agentKind !== "sub" &&
+				isConsultActivationAllowed(session)
+			);
 		if (name === "web_search") return cfgWebSearchEnabled.get(session.settings);
 		if (name === "security_scan") return cfgSecurityEnabled.get(session.settings);
 		if (name === "think") return externalThinkingActive;
@@ -903,6 +1008,7 @@ async function buildBuiltinToolPlan(
 			);
 		}
 		if (name === "task") return canUseTaskTool(session);
+		if (name === "session_search") return session.getLatencyArmSnapshot?.()?.arms.dsh_session_search === true;
 		return true;
 	};
 	if (includeYield && requestedTools && !requestedTools.includes("yield")) {
@@ -985,7 +1091,9 @@ export async function createTools(
 	const baseResults = await Promise.all(
 		baseEntries.map(async ([name, factory]) => {
 			const tool = await logger.time(`createTools:${name}`, factory as ToolFactory, session);
-			return tool ? wrapToolWithMetaNotice(tool) : null;
+			if (!tool) return null;
+			// Per-model toolAliases / argumentAliases from workflow stages.
+			return wrapAgentToolWithWorkflowAliases(wrapToolWithMetaNotice(tool), session);
 		}),
 	);
 	let tools = baseResults.filter((r): r is Tool => r !== null);
@@ -999,7 +1107,7 @@ export async function createTools(
 		// Lazy, like the vibe-mode activation in sdk.ts: only vibe sessions and their clones need it.
 		const { createVibeTools } = require("./vibe") as typeof VibeTools;
 		for (const tool of createVibeTools(session)) {
-			const wrapped = wrapToolWithMetaNotice(tool);
+			const wrapped = wrapAgentToolWithWorkflowAliases(wrapToolWithMetaNotice(tool), session);
 			tools.push(wrapped);
 			toolRegistry.set(wrapped.name, wrapped);
 			builtInNames.add(wrapped.name);
@@ -1045,5 +1153,23 @@ export async function createTools(
 		else session.isToolActive = name => finalActiveNames.has(name);
 	}
 
-	return tools;
+	// Catalog / presentation transform on real AgentTool descriptors (schema drop, filter).
+	// Must run after all tools are assembled so createTools-exposed objects match transformTools.
+	const transformed = applyWorkflowTransformTools(tools, session);
+	if (transformed !== tools) {
+		const kept = new Set(transformed.map(tool => tool.name));
+		const dropped: string[] = [];
+		for (const name of builtInNames) {
+			if (!kept.has(name)) dropped.push(name);
+		}
+		for (const name of dropped) {
+			toolRegistry.delete(name);
+			builtInNames.delete(name);
+		}
+		for (const tool of transformed) toolRegistry.set(tool.name, tool);
+		const active = new Set(transformed.map(tool => tool.name));
+		if (session.setActiveToolNames) session.setActiveToolNames(active);
+		else session.isToolActive = name => active.has(name);
+	}
+	return transformed;
 }

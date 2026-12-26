@@ -60,17 +60,17 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 
 	const read = async (path, opts, ...rest) => {
 		const options = optionsArg("read", opts, rest, ["offset", "limit"], "{ offset, limit }");
-		if (!shouldDelegateRead(path)) {
+		if (!globalThis.__omp_restricted_io__ && !shouldDelegateRead(path)) {
 			const text = await callHelper("read", path, options);
 			if (text !== undefined) return text;
 		}
-		// Protocol paths and directories (whose listing it renders) go through the read tool.
+		// Restricted I/O, protocol paths, and directories (whose listing it renders) go through the read tool.
 		const toolPath = withReadLineSelector(rawReadPath(path), options);
 		return toolPath === null ? "" : readToolText(toolPath);
 	};
 	const write = async (path, data) => {
-		// Schemes without an on-disk root (agent://, ssh://, …) go through the write tool.
-		if (!shouldDelegateRead(path)) return callHelper("writeFile", path, data);
+		// Restricted I/O and schemes without an on-disk root (agent://, ssh://, …) go through the write tool.
+		if (!globalThis.__omp_restricted_io__ && !shouldDelegateRead(path)) return callHelper("writeFile", path, data);
 		if (typeof data !== "string") throw new TypeError(`write() to ${path} expects string data`);
 		const res = await globalThis.__omp_call_tool__("write", { path, content: data });
 		// A failed write (an agent that cannot take the message, a read-only scheme) is a result, not a throw.
@@ -139,6 +139,17 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			return async (args, options) => globalThis.__omp_call_tool__(prop, args ?? {}, options);
 		},
 	});
+	const catalog = {
+		searchTools: (query, opts) =>
+			globalThis.__omp_call_tool__("__catalog_search__", {
+				query,
+				...(opts && typeof opts === "object" ? opts : {}),
+			}),
+		describeTools: names =>
+			globalThis.__omp_call_tool__("__catalog_describe__", {
+				names: Array.isArray(names) ? names : [names],
+			}),
+	};
 
 	// `.key`, `[index]`, `["key"]` chains, as Python `output(query=)`: a missing key or index yields null.
 	const queryTokens = query => {
@@ -818,6 +829,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 	globalThis.tool = tool;
 	// OpenAI models are trained on `functions.<name>(...)` calls and write them unprompted.
 	globalThis.functions = tool;
+	globalThis.catalog = catalog;
 	globalThis.completion = completion;
 	globalThis.output = output;
 	globalThis.agent = agent;

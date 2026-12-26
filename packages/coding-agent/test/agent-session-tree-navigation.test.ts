@@ -121,7 +121,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 
 	it("summarizes the branch it leaves when navigating back to the main path", async () => {
 		const { users, assistants } = await converse("Main branch start", "Main branch continue");
-		ctx.sessionManager.branch(assistants[0].id);
+		await ctx.sessionManager.branch(assistants[0].id);
 		await converse("Branch path");
 
 		const result = await ctx.session.navigateTree(users[1].id, { summarize: true });

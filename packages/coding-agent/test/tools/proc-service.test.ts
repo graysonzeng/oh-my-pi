@@ -13,6 +13,7 @@ import type { DaemonClient, DaemonOp, UnitRef } from "../../src/daemon/protocol"
 import { adoptService } from "../../src/launch/services";
 import { cfgLaunchOwnerNotifications } from "../../src/tools/settings";
 import { BashTool } from "../../src/tools/bash";
+import { ToolError } from "../../src/tools/tool-errors";
 import { WriteTool } from "../../src/tools/write";
 import { sharedBrowserDaemonName } from "../../src/tools/browser/shared-daemon";
 import type { ToolSession } from "../../src/tools";
@@ -600,6 +601,26 @@ describe("bash services via proc://", () => {
 		}
 	});
 
+	it.each([{ port: 70_000, log: "", name: "bad-port" }])(
+		"rejects invalid ready.port $port for '$name' before launch",
+		async ({ port, log, name }) => {
+			const daemon = vi.spyOn(daemonClient, "daemonClient").mockRejectedValue(new Error("Unexpected launch"));
+			try {
+				const bash = new BashTool(toolSession(process.cwd()));
+				const result = bash.execute("bad-port", {
+					command: "true",
+					name,
+					ready: { log, port, host: "", timeout: 5 },
+				});
+				await expect(result).rejects.toBeInstanceOf(ToolError);
+				await expect(result).rejects.toThrow("ready.port");
+				expect(daemon).not.toHaveBeenCalled();
+			} finally {
+				daemon.mockRestore();
+			}
+		},
+	);
+
 	it("keeps the settled service result when a steer arrives during log retrieval", async () => {
 		const now = Date.now();
 		const daemon = serviceUnit("ready-service", { state: "starting", pids: [12345], owner: "Main" });
@@ -645,13 +666,13 @@ describe("bash services via proc://", () => {
 		{
 			label: "materialized placeholders",
 			name: "",
-			ready: { log: "", port: 0, host: "", timeout: 30 },
+			ready: { log: "", host: "", timeout: 30 },
 			ignored: false,
 		},
 		{ label: "blank fields", name: "   ", ready: { log: "", host: "" }, ignored: false },
 		{ label: "timeout only", ready: { timeout: 30 }, ignored: false },
 		{ label: "host only", ready: { host: "127.0.0.1" }, ignored: false },
-		{ label: "log condition", ready: { log: "READY", port: 0, timeout: 30 }, ignored: true },
+		{ label: "log condition", ready: { log: "READY", timeout: 30 }, ignored: true },
 		{ label: "port condition", name: "", ready: { log: "", port: 1, host: "", timeout: 1 }, ignored: true },
 	])("runs plain commands with $label and only warns for readiness conditions", async ({ name, ready, ignored }) => {
 		const bash = new BashTool(toolSession());

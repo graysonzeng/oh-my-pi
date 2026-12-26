@@ -63,7 +63,7 @@ import { type VibeCli } from "../tools/details/vibe";
 import { cfgTaskAgentAccountPools, cfgTaskAgentModelOverrides } from "../task/settings";
 /**
  * CLI flavor → bundled agent type. This IS the model-tier mapping: `sonic`
- * carries `model: "@smol"` (the configured fast/low-latency role) and `task`
+ * carries `gateway/deepseek-v4-flash:high` then `gateway/grok-4.6:high`, and `task`
  * carries `model: "@task"` (inherits the session's strong model).
  * Resolution goes through {@link resolveAgentModelSelection} exactly like a
  * `task` spawn, so `task.agentModelOverrides` and model-role settings apply.
@@ -377,7 +377,6 @@ export class VibeSessionRegistry {
 		const { patterns, role } = resolveAgentModelSelection({
 			settingsOverride: agentModelOverrides[agentName],
 			agentModel: agent.model,
-			settings: session.settings,
 			activeModelPattern: session.getActiveModelString?.(),
 			fallbackModelPattern: session.getModelString?.(),
 		});
@@ -1381,7 +1380,6 @@ export class VibeSessionRegistry {
 			onProgress,
 			authStorage: session.authStorage,
 			modelRegistry: session.modelRegistry,
-			settings: session.settings,
 			asyncJobManager: session.asyncJobManager,
 			backgroundLifecycle: session.backgroundLifecycle,
 			timedPromotion: session.timedPromotion,

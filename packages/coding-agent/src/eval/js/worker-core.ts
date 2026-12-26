@@ -277,6 +277,7 @@ export class WorkerCore {
 			sessionId: snapshot.sessionId,
 			localRoots: snapshot.localRoots,
 			packageRoot: snapshot.packageRoot,
+			restrictedIo: snapshot.restrictedIo,
 		});
 		return this.#runtime;
 	}
@@ -341,6 +342,7 @@ export class WorkerCore {
 			// An isolated worker owns its realm's modules; inline, the realm is the host's.
 			if (touchLog && this.#options.mode === "isolated") trackRun(touchLog, () => runtime.touchLog());
 			runtime.setCwd(snapshot.cwd);
+			runtime.setRestrictedIo(snapshot.restrictedIo === true);
 			runtime.syncPreludes(snapshot.preludes ?? []);
 			const value = await runtime.run(code, filename, hooks, {
 				runId,

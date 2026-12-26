@@ -106,7 +106,7 @@ if (defaultOn.has("advisor") || defaultOn.has("advisor-no-model")) {
 	cfgAdvisorEnabled.set(settings, true);
 	settings.setModelRole(
 		"advisor",
-		defaultOn.has("advisor") ? "anthropic/claude-sonnet-4-5" : "anthropic/claude-missing",
+		defaultOn.has("advisor") ? "anthropic/claude-opus-4-5" : "anthropic/claude-missing",
 	);
 }
 const session = new AgentSession({

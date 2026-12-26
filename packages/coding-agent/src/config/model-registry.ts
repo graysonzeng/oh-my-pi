@@ -3320,6 +3320,7 @@ export class ModelRegistry {
 					headers: providerConfig.headers,
 					compat: mergeCompat(providerConfig.compat, disableStrictCompat),
 					remoteCompaction: providerConfig.remoteCompaction,
+					referenceProvider: providerConfig.referenceProvider,
 					discovery: providerConfig.discovery,
 					type: providerConfig.type,
 					optional: false,
@@ -4014,6 +4015,7 @@ export class ModelRegistry {
 		}
 		let localProbeUnavailable = false;
 		let discoveryError: string | undefined;
+		let refusedLocalProbe = false;
 		let discoveryAuthRejected = false;
 		const fetchDynamicModels = async (): Promise<readonly ModelSpec<Api>[] | null> => {
 			try {
@@ -4032,6 +4034,15 @@ export class ModelRegistry {
 					return null;
 				}
 				discoveryError = error instanceof Error ? error.message : String(error);
+				// Bun reports ConnectionRefused directly; Node fetch wraps ECONNREFUSED in cause.
+				refusedLocalProbe =
+					providerConfig.optional === true &&
+					this.#implicitLocalProviders.has(providerId) &&
+					([error, error instanceof Error ? error.cause : undefined].some(
+						e =>
+							e instanceof Error && "code" in e && (e.code === "ECONNREFUSED" || e.code === "ConnectionRefused"),
+					) ||
+						/\bECONNREFUSED\b/.test(discoveryError));
 				// A 401/403 means the endpoint is reachable but rejected the
 				// request's credentials (or the keyless assumption). Surface it
 				// as an auth failure instead of a generic outage so the hub can
@@ -4083,7 +4094,7 @@ export class ModelRegistry {
 			error: discoveryError,
 		});
 		if (discoveryError) {
-			this.#warnProviderDiscoveryFailure(providerConfig, discoveryError);
+			this.#logProviderDiscoveryFailure(providerConfig, discoveryError, refusedLocalProbe);
 		}
 		return {
 			models: this.#applyProviderModelOverrides(
@@ -4125,15 +4136,21 @@ export class ModelRegistry {
 		};
 	}
 
-	#warnProviderDiscoveryFailure(providerConfig: DiscoveryProviderConfig, error: string): void {
+	#logProviderDiscoveryFailure(
+		providerConfig: DiscoveryProviderConfig,
+		error: string,
+		refusedLocalProbe: boolean,
+	): void {
+		const level = refusedLocalProbe ? "debug" : "warn";
+		const key = `${level}:${error}`;
 		const previous = this.#lastDiscoveryWarnings.get(providerConfig.provider);
-		if (previous === error) {
+		if (previous === key) {
 			return;
 		}
-		this.#lastDiscoveryWarnings.set(providerConfig.provider, error);
+		this.#lastDiscoveryWarnings.set(providerConfig.provider, key);
 		const { baseUrl } = providerConfig;
 		const url = baseUrl && redactUrlForLog(baseUrl);
-		logger.warn("model discovery failed for provider", {
+		logger[level]("model discovery failed for provider", {
 			provider: providerConfig.provider,
 			url,
 			error,
@@ -6733,6 +6750,7 @@ export interface ProviderConfigInput {
 	api?: Api;
 	/** Serving engine or gateway whose catalog rules this provider's models resolve; `api` defaults to `openai-completions`. */
 	type?: string;
+	referenceProvider?: string;
 	streamSimple?: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream;
 	headers?: Record<string, string>;
 	compat?: ModelSpec<Api>["compat"];
@@ -6790,6 +6808,7 @@ export interface ProviderConfigInput {
 	models?: Array<{
 		id: string;
 		name: string;
+		requestModelId?: string;
 		api?: Api;
 		kind?: ModelKind;
 		baseUrl?: string;

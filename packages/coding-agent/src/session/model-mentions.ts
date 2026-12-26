@@ -174,7 +174,7 @@ export class ModelMentionRegistry {
 						speed: mention.speed,
 					}),
 					model: [mentionDispatchSelector(mention)],
-					thinkingLevel: mention.thinkingLevel ?? task.thinkingLevel,
+					thinkingLevel: mention.thinkingLevel ?? AUTO_THINKING,
 					serviceTier: mention.speed && MODEL_SPEED_TIERS[mention.speed],
 					filePath: undefined,
 				})),

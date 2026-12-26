@@ -1,6 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, ToolExample } from "@oh-my-pi/pi-ai";
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
@@ -13,9 +13,11 @@ import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
 import type { EvalDisplayOutput } from "../eval/types";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
+import { collectSessionPtcCatalogTools } from "../eval/catalog-bridge";
 import { IdleTimeout } from "../eval/idle-timeout";
 import {
 	evalPreludeSummary,
+	type EvalPreludeDefinition,
 	getEnabledEvalPreludes,
 	hasEvalPreludeGuide,
 	noteEvalPreludesNamed,
@@ -50,6 +52,9 @@ import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
 import { resolveAdvertisedEvalBackends, resolveEvalBackends } from "./eval-backends";
+import { renderPtcSkeletonCatalog } from "./ptc-catalog";
+import evalCodeModeDescription from "../prompts/tools/eval-code-mode.md" with { type: "text" };
+import { generateCodeModeDeclarations } from "./eval-format/code-mode-declarations";
 import { formatOutputNotice } from "./output-meta-format";
 import {
 	resolveArtifactSpillThreshold,
@@ -65,10 +70,13 @@ import { docTopicsReadable } from "./doc-topics";
 import { FileChanges } from "./file-changes";
 
 import { cfgEvalAutoProvision, cfgEvalToolsEnabled } from "../eval/settings";
+import { type EvalGateParityReceiptV1, mayMigrateEvalGate, recordOrRequireEvalParity } from "../latency/eval-parity";
 import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
 import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
 import { cfgToolsMaxTimeout } from "./settings";
+
+export { mayMigrateEvalGate, recordOrRequireEvalParity };
 
 /** Language tokens the eval tool accepts, in stable display order. */
 type EvalLanguageToken = "py" | "js";
@@ -301,6 +309,38 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		};
 	}
 
+	/** Frozen advertised snapshot; sessions without a snapshot owner advertise the live set. */
+	#advertisedPreludes(session: ToolSession): readonly EvalPreludeDefinition[] {
+		return session.getAdvertisedEvalPreludes?.() ?? getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []);
+	}
+
+	/**
+	 * PTC / Code Mode advertisement: a budgeted skeleton catalog of bridged
+	 * tools plus search/describe recovery. Direct keep-set tools are omitted
+	 * so the prompt never advertises a tool the model can already call.
+	 */
+	#codeModeDescription(baseDescription: string): string | undefined {
+		const session = this.session;
+		const directToolNames = session?.getCodeModeDirectToolNames?.();
+		if (!session || !directToolNames) return undefined;
+		const catalog = renderPtcSkeletonCatalog(collectSessionPtcCatalogTools(session));
+		const preludeDeclarations = this.#advertisedPreludes(session)
+			.map(definition => (definition as { codeModeDeclarations?: string }).codeModeDeclarations?.trim())
+			.filter((declaration): declaration is string => Boolean(declaration))
+			.join("\n\n");
+		return prompt.render(evalCodeModeDescription, { baseDescription, catalog, preludeDeclarations });
+	}
+	/** Only syntax not obvious from the field schema; filtered by enabled language. */
+	static readonly #examples: readonly ToolExample<typeof evalSchema.infer>[] = [
+		{
+			caption: "Load a script with spaces without echoing its source",
+			call: { language: "py", code: '%load "scripts/my setup.py"' },
+		},
+	];
+	get examples(): readonly ToolExample<typeof evalSchema.infer>[] {
+		const langs = new Set(this.#enabledLanguages());
+		return EvalTool.#examples.filter(ex => "call" in ex && langs.has(ex.call.language));
+	}
 	/** Session-scoped schema advertising only the enabled runtimes and the configured timeout ceiling. */
 	get parameters(): typeof evalSchema {
 		const langs = this.#enabledLanguages();
@@ -386,6 +426,20 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		if (this.#proxyExecutor) return this.#proxyExecutor(params, signal);
 		const session = this.session;
 		if (!session) throw new ToolError("Eval tool requires a session when not using proxy executor");
+		const frozenArm = session.isLatencyArmEnabled
+			? session.isLatencyArmEnabled("eval_gate_migration")
+			: session.settings.get("latency.arms.evalGateMigration") === true;
+		const evalGateArmEnabled = frozenArm === true;
+		// Optional session-provided parity receipt (tests / offline proven receipt).
+		const sessionReceipt = (session as { evalGateParityReceipt?: EvalGateParityReceiptV1 }).evalGateParityReceipt;
+		const evalGateControl = recordOrRequireEvalParity(sessionReceipt, evalGateArmEnabled);
+		// Treatment receipt: native control actually engaged on this eval gate.
+		if (evalGateControl === "native-control") session.markLatencyArmFired?.("eval_gate_migration");
+		const evalGateNotice = evalGateArmEnabled
+			? evalGateControl === "native-control"
+				? "[eval-gate] native-control selected from proven parity receipt; bridge retained until native owner cutover"
+				: "[eval-gate] migration not proven; parity receipt unavailable/unproven; bridge control retained"
+			: undefined;
 
 		noteEvalPreludesNamed(params.code, params.language, session);
 		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
@@ -409,6 +463,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		}
 		const backend = await resolveBackend(session, language, { signal, timeoutMs: timeoutSec * 1000 });
 		const source = await prepareEvalSource(params, session, signal);
+		const cellNotice = [notice, evalGateNotice].filter(Boolean).join("\n") || undefined;
 		const sessionAbortController = new AbortController();
 		const cell: ResolvedEvalCell = {
 			toolCallId,
@@ -420,7 +475,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			timeoutMs: timeoutSec * 1000,
 			reset: params.reset ?? false,
 			backend,
-			notice,
+			notice: cellNotice,
 			excludeWebP,
 			sessionAbort: sessionAbortController,
 		};

@@ -13,6 +13,7 @@ test("model listing exposes one provider-qualified route per upstream model", as
 		object: "model",
 		owned_by: provider,
 		api: "mock",
+		supported_endpoint_types: [],
 		display_name: "shared-model",
 		context_length: 200_000,
 		max_output_tokens: 32_768,

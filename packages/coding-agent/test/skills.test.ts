@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import "@oh-my-pi/pi-coding-agent/discovery";
 import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+import { MAX_SKILL_DESCRIPTION_CHARS } from "@oh-my-pi/pi-coding-agent/capability/skill";
 import { getWslWindowsHomeCandidate, runHostProbe } from "@oh-my-pi/pi-coding-agent/discovery/agents";
 import {
 	type LoadSkillsOptions,
@@ -101,6 +102,25 @@ describe("skill discovery", () => {
 		"unknown-field",
 		"valid-skill",
 	];
+
+	it("warns when a description exceeds the listing budget without truncating it", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-skill-desc-"));
+		try {
+			const skillDir = path.join(tempDir, "wide-trigger");
+			await fs.mkdir(skillDir);
+			const description = "x".repeat(MAX_SKILL_DESCRIPTION_CHARS + 1);
+			await fs.writeFile(
+				path.join(skillDir, "SKILL.md"),
+				["---", "name: wide-trigger", `description: ${description}`, "---", "", "# Wide"].join("\n"),
+			);
+			const { skills, warnings } = await loadSkillsFromDir({ dir: tempDir, source: "test" });
+			expect(skills).toHaveLength(1);
+			expect(skills[0].description).toBe(description);
+			expect(warnings.some(warning => warning.message.includes(String(MAX_SKILL_DESCRIPTION_CHARS)))).toBe(true);
+		} finally {
+			await removeWithRetries(tempDir);
+		}
+	});
 
 	it("loadSkillsFromDir loads a skills root sorted case-insensitively, and nothing from a missing dir or a skill dir", async () => {
 		const { skills, warnings } = await loadSkillsFromDir({ dir: fixturesDir, source: "test" });

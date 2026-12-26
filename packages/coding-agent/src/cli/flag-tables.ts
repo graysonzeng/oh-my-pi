@@ -104,6 +104,7 @@ const BOOLEAN_FIELDS = {
 	"--advisor": "advisor",
 	/** Print mode: wake the session with background-job results before exiting, even when `async.printWake` is off. */
 	"--wait-async": "waitAsync",
+	"--consult": "consult",
 	"--external-thinking": "externalThinking",
 	"--prewalk": "prewalk",
 	"--no-prewalk": "noPrewalk",
@@ -169,7 +170,7 @@ function recordInvalid(result: Args, flag: string, value: string, expected: read
 	);
 }
 
-function oneOf<K extends "mode" | "approvalMode" | "outputSchemaMode">(
+function oneOf<K extends "mode" | "approvalMode" | "outputSchemaMode" | "ptc">(
 	field: K,
 	values: readonly NonNullable<Args[K]>[],
 ): StringSetter {
@@ -185,6 +186,7 @@ const MODES: readonly Mode[] = ["text", "json", "rpc", "rpc-ui", "acp"];
 const APPROVAL_MODES: readonly ApprovalMode[] = ["always-ask", "always-ask-cached", "write", "yolo"];
 
 const OUTPUT_SCHEMA_MODES: readonly StructuredSubagentSchemaMode[] = ["strict", "permissive"];
+const PTC_MODES: readonly NonNullable<Args["ptc"]>[] = ["off", "on", "auto"];
 
 const MAX_TIME_DURATION_RE = /^(\d+(?:\.\d+)?)([smh])$/;
 const MAX_TIME_UNIT_SECONDS: Record<string, number> = { s: 1, m: 60, h: 3600 };
@@ -218,6 +220,10 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 		if (!value.trim()) throw new CliUsageError("--goal requires a non-empty objective.");
 		return value.trim();
 	}),
+	"--consult-model": (result, value) => {
+		result.consultModel = value;
+		result.consult = true;
+	},
 	"--max-time": assign("maxTime", parseMaxTimeSeconds),
 	"--warn-cost": assign("warnCost", parseCostUsd),
 	"--max-cost": assign("maxCost", parseCostUsd),
@@ -248,6 +254,7 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 	"--only-mcp": assign("onlyMcp", value => commaList(value).filter(Boolean)),
 	"--approval-mode": oneOf("approvalMode", APPROVAL_MODES),
 	"--output-schema-mode": oneOf("outputSchemaMode", OUTPUT_SCHEMA_MODES),
+	"--ptc": oneOf("ptc", PTC_MODES),
 };
 
 const setResume: OptionalFlagConfig["set"] = (result, value) => {

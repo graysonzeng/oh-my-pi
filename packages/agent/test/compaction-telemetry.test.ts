@@ -3,7 +3,13 @@
  * handoff document, branch summary. `completeSimple` is spied, so no HTTP.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { compact, generateBranchSummary, generateHandoff, generateSummary } from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	compact,
+	generateBranchSummary,
+	generateHandoff,
+	generateSummary,
+	REQUIRED_CHECKPOINT_SUMMARY_HEADINGS,
+} from "@oh-my-pi/pi-agent-core/compaction";
 import { GenAIAttr, GenAIOperation, OmpGenAIAttr, resolveTelemetry } from "@oh-my-pi/pi-agent-core/telemetry";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
@@ -53,11 +59,13 @@ const chatSpans = (): ReadableSpan[] =>
 	exporter.getFinishedSpans().filter(s => s.attributes[GenAIAttr.OperationName] === GenAIOperation.Chat);
 
 const kindsOf = (spans: ReadableSpan[]) => spans.map(s => s.attributes[OmpGenAIAttr.OneshotKind]).sort();
+const checkpointSummary = (body: string): string =>
+	REQUIRED_CHECKPOINT_SUMMARY_HEADINGS.map(heading => `${heading}\n${body}`).join("\n\n");
 
 describe("compaction oneshot telemetry", () => {
 	it("tags compact() chat spans with compaction_summary + compaction_short_summary", async () => {
 		vi.spyOn(ai, "completeSimple")
-			.mockResolvedValueOnce(replyWithUsage("history summary text", 200, 90, 10, 5))
+			.mockResolvedValueOnce(replyWithUsage(checkpointSummary("history summary text"), 200, 90, 10, 5))
 			.mockResolvedValueOnce(textReply("short summary text"));
 
 		await compact(makePreparation(), MODEL, "test-api-key", undefined, undefined, { telemetry: telemetry() });

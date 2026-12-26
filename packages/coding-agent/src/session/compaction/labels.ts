@@ -5,6 +5,7 @@ import type { CompactionMethod } from "./types";
 
 /** Method names for the picker and action tenses for the composer, working row and transcript. */
 export const COMPACTION_LABELS = {
+	structured: { pending: "Structured compaction", running: "Structured compacting", done: "Structured compacted" },
 	remote: { pending: "Server compaction", running: "Server compacting", done: "Server compacted" },
 	snapcompact: { pending: "Snapcompact", running: "Snapcompacting", done: "Snapcompacted" },
 	handoff: { pending: "Handoff", running: "Handing off", done: "Handed off" },

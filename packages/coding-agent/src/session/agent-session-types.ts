@@ -48,6 +48,10 @@ import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
 import type { InheritedContext } from "./agent-session-handle";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
+import type { LatencyArmSnapshotV1 } from "../latency/arms";
+import type { DshAssignmentV1, DshExperimentId } from "../latency/assignment";
+import type { LatencyRolloutCohortStore } from "../latency/rollout-cohort";
+import type { ResolvedModelOptimization } from "../model-optimization";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { SessionSecrets } from "../secrets/session-secrets";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
@@ -58,6 +62,7 @@ import type { RichText, RichTextPart, ShellTrace } from "@oh-my-pi/pi-wire";
 import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
 import type { ToolCommandState } from "../tools/tool-commands";
+import type { ConsultUsage } from "../tools/consult-state";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { PersistentThinking } from "./persistent-thinking";
 import type { SettingsGatedToolDelta, SkillVisibilitySnapshot, SystemPromptRebuilder } from "./session-tools";
@@ -375,6 +380,14 @@ export interface AgentSessionConfig {
 	createThinkTool?: () => Promise<AgentTool | null>;
 	/** Creates the native `video_read` tool when a model switch lands on a model that supports it. */
 	createVideoReadTool?: () => Promise<AgentTool | null>;
+	/** Creates session_search for session-scoped kill/re-enable after arm invalidation. */
+	createSessionSearchTool?: () => Promise<AgentTool | null>;
+	/** Creates the built-in `consult` tool for session-scoped runtime enablement. */
+	createConsultTool?: () => Promise<AgentTool | null>;
+	/** Shared consult quota counters owned by ToolSession. */
+	consultUsage?: ConsultUsage;
+	/** When true, start with inline tool descriptors instead of provider schemas. */
+	pruneToolDescriptions?: boolean;
 	/** Model registry for API key resolution and model discovery. */
 	modelRegistry: ModelRegistry;
 	/**
@@ -449,6 +462,8 @@ export interface AgentSessionConfig {
 	onPayload?: SimpleStreamOptions["onPayload"];
 	/** Provider response hook used by the active session request path. */
 	onResponse?: SimpleStreamOptions["onResponse"];
+	/** Provider response hook used only by the primary agent loop (excludes side-channel/advisor/auto-learn calls). */
+	primaryOnResponse?: SimpleStreamOptions["onResponse"];
 	/** Raw SSE hook used by the active session request path. */
 	onSseEvent?: SimpleStreamOptions["onSseEvent"];
 	/** Per-session raw SSE diagnostic buffer. */
@@ -465,6 +480,14 @@ export interface AgentSessionConfig {
 	getToolCommandEntries?: () => Array<{ name: string; summary: string }>;
 	/** Tool command presentation state backed by the canonical tool map. */
 	toolCommands?: ToolCommandState;
+	/** Re-resolve ordinary-session model optimization for the active model. */
+	reconcileModelOptimization?: (model: Model) => Promise<ResolvedModelOptimization>;
+	/** Apply or clear SDK-owned runtime adapters after resolution. */
+	applyModelOptimization?: (resolved: ResolvedModelOptimization) => void;
+	/** Recompute live inline tool descriptor placement for the active model. */
+	resolveInlineToolDescriptors?: (modelId: string | undefined) => boolean;
+	/** Local calendar date provider used by prompt-cache invalidation. */
+	getLocalCalendarDate?: () => string;
 	/** Names pinned top-level during runtime repartitioning. */
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`); read at every apply. */
@@ -479,6 +502,8 @@ export interface AgentSessionConfig {
 	setMcpServerInstructionsSource?: (source: (() => Map<string, string> | undefined) | undefined) => void;
 	/** Installs or clears a host-owned MCP manager; see {@link AgentSession.setHostMcpManager}. */
 	setHostMcpManager?: (manager: MCPManagerApi | undefined) => void;
+	/** Wraps refreshed MCP tools with session-local instruction activation. */
+	wrapMcpInstructionActivation?: (tool: AgentTool) => AgentTool;
 	/** Time-traveling stream-rule manager. */
 	ttsrManager?: TtsrManager;
 	/** Secret obfuscator for provider and edit content. */
@@ -553,6 +578,12 @@ export interface AgentSessionConfig {
 	 * when the session borrows or disables MCP.
 	 */
 	reloadOwnedMcpServers?: () => Promise<MCPLoadResult | undefined>;
+	/** Snapshot frozen before createTools; AgentSession must adopt it. */
+	latencyArmSnapshot?: LatencyArmSnapshotV1;
+	dshAssignment?: DshAssignmentV1;
+	dshExecutionIds?: Map<DshExperimentId, string>;
+	latencyRolloutStore?: LatencyRolloutCohortStore;
+	allowHeadlessGoalContinuation?: boolean;
 	/** System prompt used by automatic session-title generation. */
 	titleSystemPrompt?: string;
 	/**

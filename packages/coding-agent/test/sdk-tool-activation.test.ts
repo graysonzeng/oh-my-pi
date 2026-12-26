@@ -1084,9 +1084,11 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		}
 		await sessionManager.ensureOnDisk();
 
-		session.setTodoPhases([]);
-		expect(await session.switchSession(session.sessionFile!)).toBe(true);
-		expect(session.getTodoPhases()).toMatchObject([
+		const sessionFile = session.sessionFile;
+		if (!sessionFile) throw new Error("Expected persisted session file");
+		await session.dispose();
+		const resumed = await open({ sessionManager: await SessionManager.open(sessionFile, tempDir) }, tempDir);
+		expect(resumed.getTodoPhases()).toMatchObject([
 			{ name: "Worker flow", tasks: [{ content: "Reconcile worker result", status: "completed" }] },
 		]);
 	});
@@ -1155,8 +1157,8 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			settings: configuredSettings(),
 			extensions: [toolActivationExtension],
 			customTools: [sdkCustomTool],
-			toolNames: ["read", "generate_image"],
 			requireYieldTool: true,
+			toolNames: ["read", "generate_image"],
 			restrictToolNames: false,
 		});
 		// Without bash, ambient custom and extension capabilities present top-level.
@@ -1364,7 +1366,14 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		grantAuth("openai");
 		const tempDir = makeTempDir();
 		const session = await open(
-			{ settings: Settings.isolated({ "advisor.enabled": true, "tools.approval": { write: approval } }), toolNames },
+			{
+				settings: Settings.isolated({
+					"advisor.enabled": true,
+					"advisor.allowSameModel": true,
+					"tools.approval": { write: approval },
+				}),
+				toolNames,
+			},
 			tempDir,
 		);
 		session.applyAdvisorConfigs([{ name: "writer", tools: ["write"], model: "gpt-4o-mini" }], undefined);

@@ -3,7 +3,7 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { replaceTabs, truncateToWidth } from "../../../../utils/text-width";
 import { shortenPath, TRUNCATE_LENGTHS } from "../../../../utils/render-utils";
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, spillUrl } from "@oh-my-pi/pi-utils";
 import { findScopedSettings } from "../../../../config/settings";
 import type { CustomCommand, CustomCommandAPI } from "../../../../extensibility/custom-commands/types";
 import type { HookCommandContext } from "../../../../extensibility/hooks/types";
@@ -19,7 +19,7 @@ import { resolveToCwd } from "../../../../tools/path-utils";
 import { listDirectChildRepos } from "../../../../utils/active-repo-context";
 import { github } from "../../../../utils/github";
 import { gitlab } from "../../../../utils/gitlab";
-import { buildReviewPrompt } from "./prompt";
+import { buildReviewPrompt, LARGE_DIFF_CHARACTER_LIMIT, LARGE_DIFF_FILE_LIMIT } from "./prompt";
 import {
 	createResolvedReviewTarget,
 	getReviewTargetIssue,
@@ -602,17 +602,32 @@ export async function selectReviewChoice(
 		: undefined;
 }
 
-function reviewTargetPrompt(
+async function reviewTargetPrompt(
 	ctx: HookCommandContext,
 	target: ResolvedReviewTarget,
 	instructions?: string,
-): string | undefined {
+): Promise<string | undefined> {
 	const issue = getReviewTargetIssue(target);
 	if (issue) {
 		if (ctx.hasUI) ctx.ui.notify(issue, "warning");
 		return undefined;
 	}
-	return buildReviewPrompt(target, instructions);
+	const artifactId = await ctx.sessionManager?.saveArtifact?.(target.rawDiff, "review-diff");
+	const snapshotRef =
+		artifactId === undefined
+			? undefined
+			: artifactId.startsWith("local://") || artifactId.startsWith("artifact://")
+				? artifactId
+				: spillUrl(artifactId);
+	const requiresArtifact =
+		target.rawDiff.length > LARGE_DIFF_CHARACTER_LIMIT || target.snapshot.files.length > LARGE_DIFF_FILE_LIMIT;
+	// Headless URL-backed PR/MR reviews with no session artifact store already link immutable pr:// or mr:// slices.
+	const hasArtifactStore = ctx.sessionManager?.saveArtifact !== undefined;
+	if (requiresArtifact && snapshotRef === undefined && (ctx.hasUI || hasArtifactStore || !target.prDiffUrl)) {
+		if (ctx.hasUI) ctx.ui.notify("Unable to persist the full review diff as a stable artifact", "error");
+		return undefined;
+	}
+	return buildReviewPrompt(target, instructions, { snapshotRef });
 }
 
 function buildHeadlessReviewPrompt(focus: string | undefined, repository: string | undefined): string {

@@ -22,11 +22,22 @@ import type {
 	CompactionAvailabilityContext,
 	CompactionMethod,
 	CompactionMethodDef,
+	EngineCompactionMethod,
 	ParsedCompactArgs,
 } from "./types";
 
 /** Canonical definitions for every supported compaction method. */
 export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
+	{
+		value: "structured",
+		label: COMPACTION_LABELS.structured.pending,
+		description:
+			"Elide heavy tool results in place, preserving their original content with a bounded recovery tool; optionally summarize old assistant turns entry by entry",
+		modeDescription: "Elide heavy tool results in place while keeping originals recoverable",
+		requiresWarmPrefix: true,
+		autoAction: "structured",
+		manualOverrides: { methodOrder: ["structured"] },
+	},
 	{
 		value: "remote",
 		label: COMPACTION_LABELS.remote.pending,
@@ -120,10 +131,12 @@ export const COMPACTION_METHOD_CHOICES = COMPACTION_METHOD_DEFS.map(({ value, la
 }));
 
 /**
- * Default threshold/overflow fallback order: the methods that read the warm prompt cache in the
- * background first (server-native, then handoff), then local/fast methods, portable summary last.
+ * Default threshold/overflow fallback order: structured preservation first so
+ * original tool content is recoverable before any destructive method sees it,
+ * then server-native, then local/fast methods, portable summary last.
  */
 export const DEFAULT_COMPACTION_METHOD_ORDER: CompactionMethod[] = [
+	"structured",
 	"remote",
 	"handoff",
 	"snapcompact",
@@ -159,18 +172,32 @@ export function resolveCompactionMethodOrder(value: unknown): CompactionMethod[]
 	return methods;
 }
 
+const STRATEGY_BY_COMPACTION_METHOD: Record<
+	EngineCompactionMethod,
+	"context-full" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact"
+> = {
+	remote: "context-full",
+	snapcompact: "snapcompact",
+	handoff: "handoff",
+	spotlight: "spotlight",
+	shake: "shake",
+	smolscan: "smolscan",
+	soft: "context-full",
+};
+
 /**
- * Convert the selected method into the agent-core engine's compact flags.
- * The engine remains usable by SDK consumers that do not expose the coding
- * agent's ordered preference lists.
+ * Convert the selected engine method into the agent-core engine's compact flags.
+ * `structured` has no engine translation (it never enters the checkpoint
+ * pipeline), so callers must narrow it away before calling this — the parameter
+ * type enforces that at compile time.
  */
 export function resolveMethodSettings(
 	settings: CompactionSettings,
-	method: CompactionMethod,
+	method: EngineCompactionMethod,
 ): EngineCompactionSettings {
 	return {
 		...settings,
-		strategy: METHOD_DEF_BY_ID[method].engineStrategy,
+		strategy: STRATEGY_BY_COMPACTION_METHOD[method],
 		remoteEnabled: method === "remote",
 	};
 }
@@ -196,6 +223,8 @@ export function isCompactionMethodUsable(
 	availability?: CompactionAvailabilityContext,
 ): boolean {
 	switch (candidate) {
+		case "structured":
+			return availability?.structuredAvailable !== false;
 		case "remote":
 			return canUseRemoteCompaction(model, resolveMethodSettings(settings, candidate));
 		case "snapcompact":
@@ -255,16 +284,29 @@ export function resolveIdleCompactionPlan(
  * First configured method a threshold pass would run, or undefined when it is
  * local/prefix-free (`snapcompact`/`shake`/`spotlight`/`smolscan`) — those do not
  * speculate against the active model's prefix. `failed` methods are passed over.
+ * `structured` is speculative like remote/handoff/soft: its assistant-entry
+ * summarization is an LLM call worth hiding behind the lead band.
  */
 export function resolveSpeculationMethod(
 	model: Model | null | undefined,
 	settings: CompactionSettings,
-	{ failed, spotlightAvailable }: { failed?: ReadonlySet<CompactionMethod>; spotlightAvailable?: boolean } = {},
-): "remote" | "handoff" | "soft" | undefined {
+	{
+		failed,
+		skipRemote = false,
+		spotlightAvailable,
+		structuredAvailable,
+	}: {
+		failed?: ReadonlySet<CompactionMethod>;
+		skipRemote?: boolean;
+		spotlightAvailable?: boolean;
+		structuredAvailable?: boolean;
+	} = {},
+): "structured" | "remote" | "handoff" | "soft" | undefined {
 	for (const candidate of resolveCompactionMethodOrder(settings.methodOrder)) {
 		if (failed?.has(candidate)) continue;
 		const available = isCompactionMethodUsable(candidate, "threshold", model ?? undefined, settings, false, {
 			spotlightAvailable,
+			structuredAvailable,
 		});
 		if (!available) continue;
 		if (candidate === "handoff" && model != null && !canCacheMidTurnSideTurn(model)) {
@@ -272,7 +314,9 @@ export function resolveSpeculationMethod(
 			if (canCacheTurnEndHandoff(model)) return undefined;
 			continue;
 		}
-		return candidate === "remote" || candidate === "handoff" || candidate === "soft" ? candidate : undefined;
+		return candidate === "structured" || candidate === "remote" || candidate === "handoff" || candidate === "soft"
+			? candidate
+			: undefined;
 	}
 	return undefined;
 }

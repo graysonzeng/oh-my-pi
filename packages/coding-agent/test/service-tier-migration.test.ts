@@ -13,6 +13,7 @@ import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
+import { cfgTierXai } from "@oh-my-pi/pi-coding-agent/config/workflow-settings";
 import {
 	cfgTierAdvisor,
 	cfgTierAnthropic,
@@ -57,7 +58,7 @@ describe("serviceTier → tier.* settings migration", () => {
 	}
 
 	it.each<[Record<string, unknown>, Record<string, string>]>([
-		[{ serviceTier: "priority" }, { openai: "priority", anthropic: "priority", google: "priority" }],
+		[{ serviceTier: "priority" }, { openai: "priority", anthropic: "priority", google: "priority", xai: "none" }],
 		[{ serviceTier: "openai-only" }, { openai: "priority", anthropic: "none", google: "none" }],
 		[{ serviceTier: "claude-only" }, { openai: "none", anthropic: "priority" }],
 		[{ serviceTier: "flex" }, { openai: "flex", anthropic: "none" }],
@@ -72,6 +73,7 @@ describe("serviceTier → tier.* settings migration", () => {
 			openai: cfgTierOpenai,
 			anthropic: cfgTierAnthropic,
 			google: cfgTierGoogle,
+			xai: cfgTierXai,
 			subagent: cfgTierSubagent,
 			advisor: cfgTierAdvisor,
 		};
@@ -79,6 +81,14 @@ describe("serviceTier → tier.* settings migration", () => {
 			Object.keys(expected).map(key => [key, tiers[key as keyof typeof tiers].get(settings)]),
 		);
 		expect(actual).toEqual(expected);
+	});
+
+	it("leaves a fresh config on the per-family defaults", async () => {
+		const settings = await loadWith({});
+		expect(cfgTierOpenai.get(settings)).toBe("none");
+		expect(cfgTierXai.get(settings)).toBe("none");
+		expect(cfgTierSubagent.get(settings)).toBe("inherit");
+		expect(cfgTierAdvisor.get(settings)).toBe("none");
 	});
 });
 

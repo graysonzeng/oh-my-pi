@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
@@ -273,6 +273,62 @@ describe("OpenAI Responses transient stream retry", () => {
 		const result = await stream.result();
 		expect(result.stopReason).toBe("toolUse");
 		expect(JSON.parse(JSON.stringify(result.content[1]))).toEqual(liveCall({ path: "README.md" }));
+	});
+
+	it("retries a pre-output SSE bad_response_status_code error with a fresh request", async () => {
+		let attempt = 0;
+		const fetchMock = vi.fn(async () => {
+			attempt++;
+			if (attempt === 1) {
+				return new Response(
+					sseBody([
+						{
+							type: "error",
+							error: { code: "bad_response_status_code", message: "openai_error" },
+						},
+					]),
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				);
+			}
+			return text("Recovered", "resp_recovered");
+		}) as FetchImpl;
+
+		const responseStream = streamOpenAIResponses(model, context, {
+			apiKey: "test-key",
+			fetch: fetchMock,
+			providerRetryWait: noWait,
+		});
+		const events: AssistantMessageEvent[] = [];
+		for await (const event of responseStream) events.push(event);
+		const result = await responseStream.result();
+
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(result.stopReason).toBe("stop");
+		expect(events.map(event => event.type)).toEqual(["start", "text_start", "text_delta", "text_end", "done"]);
+	});
+
+	it("does not retry a pre-output SSE invalid_request_error", async () => {
+		const fetchMock = vi.fn(
+			async () =>
+				new Response(
+					sseBody([
+						{
+							type: "error",
+							error: { code: "invalid_request_error", message: "Tool schema is invalid" },
+						},
+					]),
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				),
+		) as FetchImpl;
+
+		const result = await streamOpenAIResponses(model, context, {
+			apiKey: "test-key",
+			fetch: fetchMock,
+			providerRetryWait: async () => {},
+		}).result();
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(result.stopReason).toBe("error");
 	});
 
 	it("honors caller abort during the retry wait", async () => {

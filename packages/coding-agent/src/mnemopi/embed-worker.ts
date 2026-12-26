@@ -14,7 +14,12 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { claimWorkerStdout, type WorkerStdout } from "../daemon/modules/speech-frames";
 import { startParentWatchdog } from "../subprocess/parent-watchdog";
 import { lineReader } from "../utils/line-reader";
-import type { MnemopiEmbedModelId, MnemopiEmbedWorkerInbound, MnemopiEmbedWorkerOutbound } from "./embed-protocol";
+import {
+	applyEmbedInstructionPrefix,
+	type MnemopiEmbedModelId,
+	type MnemopiEmbedWorkerInbound,
+	type MnemopiEmbedWorkerOutbound,
+} from "./embed-protocol";
 
 /** The reply channel, claimed when the worker starts. */
 let stdout: WorkerStdout | undefined;
@@ -76,7 +81,8 @@ async function handleEmbed(message: Extract<MnemopiEmbedWorkerInbound, { type: "
 		// holds the cached `LocalEmbeddingModel` wrapper from before.
 		const { instance } = await ensureLoaded(message.model, message.cacheDir);
 		const vectors: number[][] = [];
-		const batches = instance.embed([...message.texts], message.batchSize);
+		const texts = applyEmbedInstructionPrefix(message.model, message.texts, message.role);
+		const batches = instance.embed(texts, message.batchSize);
 		for await (const batch of batches) {
 			for (const row of batch) vectors.push(row);
 		}

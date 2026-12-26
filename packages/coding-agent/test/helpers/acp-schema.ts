@@ -13,3 +13,9 @@ export function expectAcpStructure(schema: Type, value: unknown): void {
 	const isValid = !(result instanceof arkType.errors);
 	expect(isValid, isValid ? undefined : formatIssues(result)).toBe(true);
 }
+
+export function expectAcpStructureRejects(schema: Type, value: unknown): void {
+	const result = schema(value);
+	const isValid = !(result instanceof arkType.errors);
+	expect(isValid).toBe(false);
+}

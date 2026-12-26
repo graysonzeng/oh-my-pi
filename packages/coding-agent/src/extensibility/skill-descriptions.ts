@@ -33,6 +33,8 @@ const MAX_PREVIEW_CHARS = 100;
 // A sentence or word cut shorter than this discards too much; cut at the budget instead.
 const MIN_PREVIEW_CUT = 40;
 const MAX_COMPRESSED_CHARS = 160;
+// Background-only work, so the cap leaves room for models that always think before answering.
+const COMPRESSION_TIMEOUT_MS = 120_000;
 // Revision of validCompression's rules, part of every unusable-answer marker: bump it whenever the
 // rules accept more, so answers an older, stricter revision rejected are asked for again.
 const VALIDATION_REVISION = 2;
@@ -146,7 +148,7 @@ export function createSkillDescriptionCompressor(
 						maxTokens: 1024,
 						disableReasoning: true,
 						temperature: 0,
-						signal: AbortSignal.any([AbortSignal.timeout(30_000), refused.signal]),
+						signal: AbortSignal.any([AbortSignal.timeout(COMPRESSION_TIMEOUT_MS), refused.signal]),
 						beforeDispatch: gate ? refuseAttempt : undefined,
 						fetch: gate ? transportFetch(model, undefined, refuseAttempt) : undefined,
 						onAttempt: message => {

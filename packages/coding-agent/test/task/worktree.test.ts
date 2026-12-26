@@ -205,6 +205,23 @@ describe("worktree isolation helpers", () => {
 		}
 	});
 
+	it("sizes an untracked symlink itself rather than its target", async () => {
+		if (process.platform === "win32") return;
+		const repo = await createGitRepo();
+		const targetDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-worktree-symlink-target-"));
+		tempDirs.push(targetDir);
+		const target = path.join(targetDir, "large.bin");
+		await fs.writeFile(target, "");
+		await fs.truncate(target, ISOLATION_BASELINE_MAX_CONTENT_BYTES + 1);
+		await fs.symlink(target, path.join(repo, "large-link.bin"));
+
+		const baseline = await captureBaseline(repo);
+		expect(baseline.root.untracked).toEqual(["large-link.bin"]);
+		await fs.unlink(path.join(repo, "large-link.bin"));
+		await vcs.requireGit(repo).applyPatch(baseline.root.untrackedPatch, {});
+		expect(await fs.readlink(path.join(repo, "large-link.bin"))).toBe(target);
+	});
+
 	// One fixture repo with an immutable mergeable task branch, shared across tests.
 	describe("git-backed worktree helpers", () => {
 		const TASK_BRANCH = "task/merge-staged";

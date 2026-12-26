@@ -121,8 +121,9 @@ async function probeEndpoint(wsEndpoint: string): Promise<boolean> {
  * the profile, before the launch. The profile claim makes adopt-or-start one decision per profile. A live but
  * unreachable Chrome is replaced once, on a freshly prepared profile. Throws a ToolError naming why the shared path
  * is unavailable: the browser holding the profile when one does, otherwise the tail of Chrome's output. Per-open
- * process flags are absent: a running shared Chromium cannot be relaunched for one tab, so invalid-certificate
- * handling stays page-scoped through CDP.
+ * process flags are intentionally absent: a running shared Chromium cannot be relaunched for one tab, so
+ * `allow_file_access` opens take a process-local launch instead; invalid-certificate handling stays page-scoped
+ * through CDP.
  */
 export async function ensureSharedBrowser(opts: {
 	projectDir: string;

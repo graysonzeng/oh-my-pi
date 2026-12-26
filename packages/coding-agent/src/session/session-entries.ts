@@ -527,6 +527,8 @@ export interface PersistedSessionInit {
 	skills?: string[];
 	/** Names in {@link skills} the subagent kept out of its `<skills>` listing; revival keeps them unlisted. */
 	hiddenSkills?: string[];
+	/** The agent's `outputTruncation` setting (`false` = model-family tool-output clamps disabled); absent uses the session default. */
+	outputTruncation?: boolean;
 	/** Effective advisor for this subagent: `"on"` = advisor-role model, else an explicit model pattern; absent = unadvised. */
 	advisor?: string;
 	/** Effective thresholds for a child with an explicit compaction override. */
@@ -542,6 +544,8 @@ export interface PersistedSessionInit {
 	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.
 	 */
 	parentToolCallId?: string;
+	/** Structured-policy performance class resolved at first spawn; absent on pre-class files. */
+	performanceClass?: "review" | "explore" | "worker";
 }
 
 /** Session init entry - captures initial context for subagent sessions (debugging/replay). */

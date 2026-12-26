@@ -86,7 +86,8 @@ import type { Skill } from "../extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
 import { rescopeSessionToCwd } from "../session/cwd-rescope";
 import { copyLocalArtifacts, type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
-
+import { recordExplicitUserAcceptance } from "../latency/ordinary-acceptance-sink";
+import { resolveParentFinalCodeStateRef } from "../task/workspace-code-version";
 import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "../lsp/startup-events";
 import type { MCPManager } from "../mcp";
 import {
@@ -188,7 +189,7 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { type AutoQaGrievance, setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
 import { createTodoHudStateData, getTodoHudVisibility, TODO_HUD_STATE_CUSTOM_TYPE } from "../tools/todo";
-import { isClosedTodo, type TodoItem, type TodoPhase } from "../tools/details/todo";
+import { isClosedTodo, type TodoItem, todoMatchesAnyDescription, type TodoPhase } from "../tools/details/todo";
 import type { SpotlightDetails } from "../tools/details/spotlight";
 import { readArtifactText } from "../spotlight/sink";
 import { hasSpotlightOriginal } from "./view-model/overlays/spotlight-sheet";
@@ -286,7 +287,7 @@ import {
 	getRunningSubagentBadgeAgentIds,
 	getRunningSubagentBadgeRegistry,
 } from "./view-model/overlays/running-subagent-badge";
-import { SessionObserverRegistry } from "../task/session-observer-registry";
+import { type SessionObserverChangeKind, SessionObserverRegistry } from "../task/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
 import { sanitizeStatusText } from "./view-model/chrome/shared";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "./skill-command";
@@ -750,6 +751,16 @@ export interface InteractiveModeOptions {
 }
 
 const SUBAGENT_OBSERVER_UI_COALESCE_MS = 100;
+
+/**
+ * Bounded low-frequency repaint for the detached subagent HUD. Progress
+ * snapshots coalesce at ~100ms, but while a subagent is silent — no tool
+ * events, no stream chunks — nothing repaints and the row freezes on the last
+ * tool name. The ticker only invalidates the HUD block so elapsed/silence
+ * counters grow; it never emits or fabricates worker activity. Cleared as
+ * soon as no detached active rows remain, and always in `stop()`.
+ */
+export const SUBAGENT_HUD_REFRESH_MS = 2000;
 
 const CTRL_L_APPEARANCE_RESPONSE_DEADLINE_MS = 2000;
 
@@ -1735,6 +1746,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#tapeSheetHandle: OverlayHandle | undefined;
 	readonly #traySessionWatches = new Map<AgentSessionHandle, () => void>();
 	#traySyncTimer?: NodeJS.Timeout;
+	#observerUiSyncNeedsTodoReconcile = false;
 	/** Active subagent descriptions the todo HUD last rendered with (joined). */
 	#todoHudSubagentKey: string | undefined;
 	#runningSubagentCount = 0;
@@ -1745,6 +1757,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#watchedSpotlightProbe: Promise<void> | undefined;
 	/** Agents the hub can show, running or not. */
 	#inspectableSubagentCount = 0;
+	/** Low-frequency repaint ticker for the detached subagent HUD; `undefined` when idle. */
+	#subagentHudTicker?: NodeJS.Timeout;
 	#agentRegistryUnsubscribe?: () => void;
 	#agentRegistrySubscriptionTarget?: AgentHubRegistry;
 	/** MCP servers in first-seen order with their connection state. */
@@ -2591,7 +2605,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.#observerRegistry.setMainSession(this.sessionManager.getSessionFile() ?? undefined);
 		this.syncRunningSubagentBadge();
-		this.#observerRegistry.onChange(() => this.#scheduleObserverUiSync());
+		this.#observerRegistry.onChange(kind => this.#scheduleObserverUiSync(kind));
 		// Resuming from `/pause` repaints so elapsed markers catch up immediately.
 		this.#eventBusUnsubscribers.push(
 			agentPauseGate.onChange(() => {
@@ -4462,6 +4476,59 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 	}
 
+	/**
+	 * Auto-complete any open todo (pending/in_progress/blocked) whose content
+	 * matches a subagent that has finished successfully. Fires on every observer
+	 * `onChange` so the visual state stays in sync with subagent lifecycle
+	 * without requiring the agent to issue a follow-up `todo`. A todo `block`ed
+	 * while waiting on a detached subagent is included: that subagent completing
+	 * is exactly the unblock signal, and blocked todos are excluded from the stop
+	 * reminder, so leaving it blocked would strand it silently. Failed, aborted,
+	 * and non-ordinary completions (`budget_stop` / `timeout` / `hard_abort`)
+	 * are intentionally NOT auto-completed — those stay open so the user
+	 * (or the next agent turn) can decide what to do.
+	 *
+	 * Idempotent: only flips open tasks, never re-touches completed ones.
+	 */
+	#reconcileTodosWithSubagents(): void {
+		const completedDescs: string[] = [];
+		for (const session of this.#observerRegistry.getSessions()) {
+			if (session.kind !== "subagent") continue;
+			if (session.status !== "completed") continue;
+			if (session.completionKind && session.completionKind !== "completed") continue;
+			const candidate =
+				session.description?.trim() || session.progress?.description?.trim() || session.label?.trim();
+			if (candidate) completedDescs.push(candidate);
+		}
+		if (completedDescs.length === 0) return;
+
+		let mutated = false;
+		const next: TodoPhase[] = this.todoPhases.map(phase => ({
+			name: phase.name,
+			tasks: phase.tasks.map(task => {
+				if (task.status !== "pending" && task.status !== "in_progress") {
+					return task;
+				}
+				if (!todoMatchesAnyDescription(task.content, completedDescs)) return task;
+				mutated = true;
+				// Drop any blocker note along with the blocked status — the wait the
+				// note described is over.
+				return { content: task.content, status: "completed" as const };
+			}),
+		}));
+		if (!mutated) return;
+		// Persist into the session that owns the snapshot we derived `next` from,
+		// not `viewSession`: the two diverge mid focus-attach, and writing to the
+		// destination there would clobber its canonical plan. Leaving the owner
+		// bound (rather than routing through `setTodos`, which rebinds it to
+		// `viewSession`) keeps a follow-up reconcile in the same window correct.
+		const owner = this.#todoPhasesOwner ?? this.session;
+		owner.commitTodoPhases(next);
+		this.todoPhases = next;
+		this.#syncTodoHudState(owner);
+		this.#renderTodoList();
+	}
+
 	#cancelTodoAutoClearTimer(): void {
 		this.#todoAutoClearGeneration++;
 		if (this.#todoAutoClearTimer) {
@@ -4521,7 +4588,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
-	#scheduleObserverUiSync(): void {
+	#scheduleObserverUiSync(kind: SessionObserverChangeKind = "progress"): void {
+		if (kind !== "progress") {
+			this.#observerUiSyncNeedsTodoReconcile = true;
+		}
 		if (this.#observerUiSyncTimer) return;
 		this.#observerUiSyncTimer = setTimeout(() => {
 			this.#observerUiSyncTimer = undefined;
@@ -4532,11 +4602,21 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#flushObserverUiSync(): void {
 		this.syncRunningSubagentBadge();
-		// Only the pending-todo highlight reads subagent descriptions: repaint, but never re-sync HUD state
-		// (that would re-arm the auto-clear timer).
-		const descriptionsChanged = this.#getActiveSubagentDescriptions().join("\n") !== this.#todoHudSubagentKey;
-		if (descriptionsChanged) this.#renderTodoList();
+		if (
+			this.#observerUiSyncNeedsTodoReconcile ||
+			this.#getActiveSubagentDescriptions().join("\n") !== this.#todoHudSubagentKey
+		) {
+			if (this.#observerUiSyncNeedsTodoReconcile) {
+				this.#observerUiSyncNeedsTodoReconcile = false;
+				this.#reconcileTodosWithSubagents();
+				this.#syncTodoHudState(this.#todoPhasesOwner ?? this.session);
+			}
+			// Progress-only ticks (10 Hz while subagents run) cannot change todo phases or
+			// visibility; only repaint when descriptions change or lifecycle events arrive.
+			this.#renderTodoList();
+		}
 		this.#renderSubagentList();
+		this.#ensureSubagentHudTicker();
 		if (this.#trayShown()) this.#syncTray();
 	}
 
@@ -4544,6 +4624,43 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#observerUiSyncTimer) {
 			clearTimeout(this.#observerUiSyncTimer);
 			this.#observerUiSyncTimer = undefined;
+		}
+		this.#observerUiSyncNeedsTodoReconcile = false;
+	}
+	/** Whether the anchored subagent HUD currently has detached active rows to keep alive. */
+	#hasDetachedActiveHudSessions(): boolean {
+		return this.#observerRegistry
+			.getSessions()
+			.some(session => session.kind === "subagent" && session.status === "active" && session.detached === true);
+	}
+
+	/**
+	 * Keep the detached HUD repainting at a bounded low frequency so elapsed /
+	 * silence counters advance without new progress events. Redraw only: never
+	 * emits progress or fabricates worker activity. Self-clears the moment the
+	 * HUD has nothing left to show.
+	 */
+	#ensureSubagentHudTicker(): void {
+		if (this.#subagentHudTicker) return;
+		if (!this.#hasDetachedActiveHudSessions()) {
+			this.#cancelSubagentHudTicker();
+			return;
+		}
+		const ticker = setInterval(() => {
+			if (!this.#hasDetachedActiveHudSessions()) {
+				this.#cancelSubagentHudTicker();
+				return;
+			}
+			this.#renderSubagentList();
+		}, SUBAGENT_HUD_REFRESH_MS);
+		ticker.unref?.();
+		this.#subagentHudTicker = ticker;
+	}
+
+	#cancelSubagentHudTicker(): void {
+		if (this.#subagentHudTicker) {
+			clearInterval(this.#subagentHudTicker);
+			this.#subagentHudTicker = undefined;
 		}
 	}
 
@@ -4857,6 +4974,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				return;
 			}
 			this.session.setGoalModeState({ enabled: sessionContext.mode === "goal", mode: "active", goal });
+			await this.session.goalRuntime.recoverPendingVerification();
 			const restored = await this.session.goalRuntime.onThreadResumed({
 				preserveActiveGoal: options?.preserveActiveGoal,
 			});
@@ -6142,6 +6260,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		pause: () => this.#pauseGoalAction(),
 		resume: () => this.#resumeGoalAction(),
 		drop: () => this.#confirmAndDropGoal(),
+		complete: () => this.#confirmAndCompleteGoal(),
 	};
 
 	async #openGoalMenu(state: "active" | "paused"): Promise<void> {
@@ -6154,11 +6273,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			"Adjust budget…": "budget",
 			Pause: "pause",
 			Resume: "resume",
+			Complete: "complete",
 			Drop: "drop",
 		} as const;
 		const items: (keyof typeof menu)[] =
 			state === "active"
-				? ["Show details", "Adjust budget…", "Pause", "Drop"]
+				? ["Show details", "Adjust budget…", "Pause", "Complete", "Drop"]
 				: ["Resume", "Show details", "Adjust budget…", "Drop"];
 		const choice = await this.showHookSelector(title, items, undefined, { kind: "user" });
 		if (choice && Object.hasOwn(menu, choice)) await this.#goalActions[menu[choice as keyof typeof menu]]();
@@ -6232,6 +6352,48 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** End the `working` hold of `init({ startupRun })` once the command-line prompts are dispatched. */
 	settleStartupRun(): void {
 		settleStartupRun();
+	}
+
+	async #confirmAndCompleteGoal(): Promise<void> {
+		const state = this.session.getGoalModeState();
+		if (!state?.goal || state.goal.status === "dropped" || state.goal.status === "complete") {
+			this.showWarning("No goal to complete.");
+			return;
+		}
+		const confirmed = await this.showHookConfirm(
+			"Complete goal?",
+			"This marks the goal complete from the host. Use only when the current repo evidence satisfies the objective.",
+		);
+		if (!confirmed) return;
+		// Ordinary trusted acceptance sink (Batch 1 W1): explicit host-confirmed
+		// user accept only — never auto on stop / LLM done / todo-complete.
+		const objective = state.goal.objective.trim();
+		if (objective) {
+			try {
+				const codeState = await resolveParentFinalCodeStateRef(this.session.sessionManager.getCwd());
+				const acceptance = recordExplicitUserAcceptance(this.session, {
+					acceptanceItems: [objective],
+					status: "passed",
+					eventId: `user-accept:goal:${this.session.sessionManager.getSessionId()}:${state.goal.id}`,
+					...(codeState ? { codeState } : {}),
+				});
+				if (!acceptance.recorded) {
+					logger.warn("ordinary acceptance: goal complete gated out", { reason: acceptance.reason });
+					this.showWarning(`Acceptance receipt not recorded (${acceptance.reason}). Goal still completed.`);
+				} else if (codeState?.fingerprint) {
+					this.session.setWorkspaceCodeFingerprint(codeState.fingerprint);
+				}
+			} catch (error) {
+				logger.warn("ordinary acceptance: goal complete write failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+				this.showWarning("Acceptance receipt write failed; goal still completed (not minted green).");
+			}
+		}
+		this.session.goalRuntime.cancelInFlightNominations("user_confirmed");
+		await this.session.goalRuntime.completeGoalFromTool();
+		await this.#exitGoalMode({ reason: "completed" });
+		this.showStatus("Goal completed.");
 	}
 
 	async #startGoalFromObjective(objective: string, input?: ModePromptInput): Promise<boolean> {
@@ -6785,6 +6947,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.hud.modelCycle.clear();
 		this.#cancelTodoAutoClearTimer();
 		this.#cancelObserverUiSyncTimer();
+		this.#cancelSubagentHudTicker();
 		this.cancelGoalContinuation();
 		clearInterval(this.#jobsSheetTimer);
 		this.#jobsSheetTimer = undefined;

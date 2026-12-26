@@ -19,7 +19,7 @@ describe("SessionManager session ids", () => {
 		const ids = [uuidV7SessionId(session)];
 		await session.newSession();
 		ids.push(uuidV7SessionId(session));
-		session.createBranchedSession(session.appendMessage({ role: "user", content: "hello", timestamp: 1 }));
+		await session.createBranchedSession(session.appendMessage({ role: "user", content: "hello", timestamp: 1 }));
 		ids.push(uuidV7SessionId(session));
 		expect(new Set(ids).size).toBe(3);
 	});
@@ -30,8 +30,10 @@ describe("SessionManager session ids", () => {
 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		await session.flush();
 		const firstId = uuidV7SessionId(session);
-		expect(await session.fork()).toBeTruthy();
+		const forkResult = await session.fork();
+		expect(forkResult).toBeTruthy();
 		expect(uuidV7SessionId(session)).not.toBe(firstId);
+		// New fork writes persist the source session id.
 		expect(session.getHeader()?.parentSession).toBe(firstId);
 	});
 

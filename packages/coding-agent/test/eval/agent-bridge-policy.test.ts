@@ -37,6 +37,7 @@ import type { ExecutorOptions } from "../../src/task/executor";
 import * as taskExecutor from "../../src/task/executor";
 import * as isolationRunner from "../../src/task/isolation-runner";
 import { AgentOutputManager } from "../../src/task/output-manager";
+import * as structuredSubagent from "../../src/task/structured-subagent";
 import type { AgentDefinition } from "../../src/task/types";
 import type { ToolSession } from "../../src/tools";
 
@@ -1043,6 +1044,34 @@ describe("agent() through eval runtimes", () => {
 		expect(displayAgentEvents.at(-1)?.event).toEqual(completed);
 	});
 
+	it("omits the eval request cap and inherits fresh settings without class ceilings", async () => {
+		mockAgents([taskAgent, reviewerAgent, { ...reviewerAgent, name: "scout", description: "Scout" }]);
+		const observedMaxRuntimeMs: number[] = [];
+		spyRun(options => {
+			observedMaxRuntimeMs.push(options.maxRuntimeMs ?? -1);
+			return singleResult(options);
+		});
+		const requestSpy = vi.spyOn(structuredSubagent, "runStructuredSubagent");
+
+		for (const [agent, maxRuntimeMs] of [
+			["reviewer", 0],
+			["reviewer", 3_600_000],
+			["scout", 3_600_000],
+		] as const) {
+			await runEvalAgentAndWait(
+				{ prompt: "inspect", agent },
+				{ session: makeSession({ settings: Settings.isolated({ "task.maxRuntimeMs": maxRuntimeMs }) }) },
+			);
+		}
+
+		expect(observedMaxRuntimeMs).toEqual([0, 3_600_000, 3_600_000]);
+		expect(
+			requestSpy.mock.calls.every(
+				([request]) => request.invocationKind === "eval" && !Object.hasOwn(request, "maxRuntimeMs"),
+			),
+		).toBe(true);
+	});
+
 	it("pauses the idle watchdog while a quiet or chatty agent() runs past the budget", async () => {
 		const { session } = evalEnv(settings({ "task.maxRuntimeMs": 1 }));
 		mockAgents();
@@ -1075,8 +1104,9 @@ describe("agent() through eval runtimes", () => {
 		);
 
 		await inFlight.promise;
-		// agent() must not pin the wall-clock cap; the executor inherits task.maxRuntimeMs.
-		expect(observedMaxRuntimeMs).toBeUndefined();
+		// `agent()` omits a request cap; the fresh policy therefore forwards the
+		// configured 1ms setting unchanged and does not apply a class ceiling.
+		expect(observedMaxRuntimeMs).toBe(1);
 		vi.advanceTimersByTime(10_000);
 		expect(idle.signal.aborted).toBe(false);
 

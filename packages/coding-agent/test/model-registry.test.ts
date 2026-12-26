@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Effort, type FetchImpl, type Model, type OpenAICompat, type ThinkingConfig } from "@oh-my-pi/pi-ai";
+import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
@@ -613,12 +614,13 @@ describe("ModelRegistry", () => {
 			const registry = create({
 				"cc-switch": {
 					...customProvider("openai-codex-responses", base, model),
-					compat: { supportsImageDetailOriginal: false },
+					compat: { supportsImageDetailOriginal: false, codexResponsesEndpoint: "standard" },
 					remoteCompaction: providerCompaction,
 				},
 			});
 			const resolved = registry.find("cc-switch", "gpt-5.5");
 			expect(compatConfig(resolved)?.supportsImageDetailOriginal).toBe(false);
+			expect(compatConfig(resolved)?.codexResponsesEndpoint).toBe("standard");
 			expect(resolved?.compactionModel).toBe("cc-switch/gpt-5.4");
 			// Model-level fields win; the rest come from the provider block.
 			expect(resolved?.remoteCompaction).toEqual({ ...providerCompaction, ...modelCompaction });
@@ -857,6 +859,91 @@ describe("ModelRegistry", () => {
 			expect(compat?.extraBody).toEqual({ source: "proxy" });
 			expect(compat?.thinkingFormat).toBeUndefined();
 			expect(compat?.reasoningContentField).toBeUndefined();
+		});
+
+		test("custom gpt-5.4 replacement preserves its explicit context window", () => {
+			const registry = create({
+				openai: customProvider("openai-responses", PROXY, { id: "gpt-5.4", contextWindow: 256000 }),
+			});
+			expect(registry.find("openai", "gpt-5.4")?.contextWindow).toBe(256000);
+		});
+
+		test("modelOverrides can still patch a custom gpt-5.4 replacement", () => {
+			const registry = create({
+				openai: {
+					...customProvider("openai-responses", PROXY, {
+						id: "gpt-5.4",
+						name: "gpt-5.4",
+						reasoning: false,
+						input: ["text"],
+						cost: ZERO_COST,
+						contextWindow: 256000,
+						maxTokens: 128000,
+					}),
+					modelOverrides: { "gpt-5.4": { contextWindow: 512000 } },
+				},
+			});
+			expect(registry.find("openai", "gpt-5.4")?.contextWindow).toBe(512000);
+		});
+
+		test("custom provider inherits missing metadata from its configured reference provider", () => {
+			const registry = create({
+				gateway: {
+					baseUrl: "https://gateway.example.com/v1",
+					apiKey: "TEST_KEY",
+					api: "openai-completions",
+					referenceProvider: "openai-codex",
+					models: [{ id: "gpt-5.6-sol" }],
+				},
+			});
+			const model = registry.find("gateway", "gpt-5.6-sol");
+			expect(registry.getError()).toBeUndefined();
+			expect(model?.contextWindow).toBe(372000);
+			expect(model?.maxTokens).toBe(128000);
+			expect(model?.provider).toBe("gateway");
+			expect(model?.api).toBe("openai-completions");
+			expect(model?.baseUrl).toBe("https://gateway.example.com/v1");
+		});
+
+		test("explicit custom model metadata overrides the configured reference provider", () => {
+			const registry = create({
+				gateway: {
+					baseUrl: "https://gateway.example.com/v1",
+					apiKey: "TEST_KEY",
+					api: "openai-completions",
+					referenceProvider: "openai-codex",
+					models: [{ id: "gpt-5.6-sol", contextWindow: 400000, maxTokens: 64000 }],
+				},
+			});
+			const model = registry.find("gateway", "gpt-5.6-sol");
+			expect(registry.getError()).toBeUndefined();
+			expect(model?.contextWindow).toBe(400000);
+			expect(model?.maxTokens).toBe(64000);
+		});
+
+		test("missing reference-provider model falls back to generic metadata inheritance", () => {
+			const registry = create({
+				gateway: {
+					baseUrl: "https://gateway.example.com/v1",
+					apiKey: "TEST_KEY",
+					api: "openai-completions",
+					referenceProvider: "openai-codex",
+					models: [{ id: "claude-sonnet-4-6" }],
+				},
+			});
+			const genericRegistry = create({
+				generic: {
+					baseUrl: "https://generic.example.com/v1",
+					apiKey: "TEST_KEY",
+					api: "openai-completions",
+					models: [{ id: "claude-sonnet-4-6" }],
+				},
+			});
+			const genericReference = genericRegistry.find("generic", "claude-sonnet-4-6");
+			const model = registry.find("gateway", "claude-sonnet-4-6");
+			expect(registry.getError()).toBeUndefined();
+			expect(model?.contextWindow).toBe(genericReference?.contextWindow);
+			expect(model?.maxTokens).toBe(genericReference?.maxTokens);
 		});
 
 		test("refresh() reloads baseUrl overrides, custom models, model overrides and their removal", async () => {
@@ -1189,6 +1276,54 @@ describe("ModelRegistry", () => {
 			if (!model) throw new Error("Expected the gateway model");
 			expect(resolveWireModelId(model, Effort.High)).toBe(id);
 			expect(resolveWireModelId(model, undefined)).toBe(id);
+		});
+
+		// Ported from deleted issue-portkey-gateway-wire-model.test.ts.
+		test("gateway requestModelId sends display-name wire id for DeepSeek V4 Flash", async () => {
+			const registry = await createFromYaml({
+				gateway: {
+					...customProvider("openai-completions", "https://gateway.example.com/v1", {
+						id: "deepseek-v4-flash",
+						name: "deepseek-v4-flash",
+						requestModelId: "DeepSeek V4 Flash",
+						api: "openai-completions",
+						reasoning: true,
+					}),
+					authHeader: true,
+				},
+			});
+			const model = registry.find("gateway", "deepseek-v4-flash");
+			expect(model).toBeDefined();
+			expect(model!.id).toBe("deepseek-v4-flash");
+			expect(model!.requestModelId).toBe("DeepSeek V4 Flash");
+			expect(resolveWireModelId(model!, Effort.Max)).toBe("DeepSeek V4 Flash");
+			expect(resolveWireModelId(model!, undefined)).toBe("DeepSeek V4 Flash");
+
+			const wireModelIds: unknown[] = [];
+			const fetchMock: FetchImpl = async (input, init) => {
+				const body =
+					input instanceof Request
+						? ((await input.clone().json()) as Record<string, unknown>)
+						: (JSON.parse(String(init?.body)) as Record<string, unknown>);
+				wireModelIds.push(body.model);
+				return new Response(JSON.stringify({ error: { message: "Unauthorized" } }), {
+					status: 401,
+					headers: { "Content-Type": "application/json" },
+				});
+			};
+			const result = await streamOpenAICompletions(
+				model as Model<"openai-completions">,
+				{
+					messages: [{ role: "user", content: "hello", timestamp: 1_700_000_000_000 }],
+				},
+				{
+					apiKey: "test",
+					fetch: fetchMock,
+					reasoning: Effort.Max,
+				},
+			).result();
+			expect(result.stopReason).toBe("error");
+			expect(wireModelIds[0]).toBe("DeepSeek V4 Flash");
 		});
 	});
 

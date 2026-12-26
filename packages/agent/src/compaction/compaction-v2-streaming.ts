@@ -37,7 +37,11 @@ import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
-import { applyCodexRequestHeaders, CODEX_BASE_URL, OPENAI_HEADER_VALUES } from "@oh-my-pi/pi-catalog/wire/codex";
+import {
+	applyCodexRequestHeaders,
+	OPENAI_HEADER_VALUES,
+	resolveCodexResponsesUrl,
+} from "@oh-my-pi/pi-catalog/wire/codex";
 import { $env, isUnexpectedSocketCloseMessage, logger, ptree, stringifyJson, toError } from "@oh-my-pi/pi-utils";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
@@ -121,7 +125,9 @@ export function getCompactionV2Endpoint(model: Model): string | undefined {
 		return appendAzureApiVersion(`${resolveAzureOpenAiBaseUrl(model)}/responses`);
 	}
 	if (api === "openai-codex-responses" || model.provider === "openai-codex") {
-		return resolveOpenAiCodexResponsesEndpoint(model.baseUrl);
+		const endpointMode =
+			model.compat && "codexResponsesEndpoint" in model.compat ? model.compat.codexResponsesEndpoint : undefined;
+		return resolveCodexResponsesUrl(model.baseUrl, endpointMode);
 	}
 	return resolveOpenAiResponsesEndpoint(model.baseUrl, model.provider);
 }
@@ -200,14 +206,6 @@ function resolveOpenAiResponsesEndpoint(baseUrl: string | undefined, provider?: 
 	const normalizedBase = rawBase.replace(/\/+$/, "");
 	if (normalizedBase.endsWith("/responses")) return normalizedBase;
 	return `${normalizedBase}/responses`;
-}
-
-function resolveOpenAiCodexResponsesEndpoint(baseUrl: string | undefined): string {
-	const rawBase = baseUrl && baseUrl.trim().length > 0 ? baseUrl : CODEX_BASE_URL;
-	const normalizedBase = rawBase.replace(/\/+$/, "");
-	if (normalizedBase.endsWith("/codex/responses")) return normalizedBase;
-	if (normalizedBase.endsWith("/codex")) return `${normalizedBase}/responses`;
-	return `${normalizedBase}/codex/responses`;
 }
 
 function resolveCompactionV2Model(model: Model): string {

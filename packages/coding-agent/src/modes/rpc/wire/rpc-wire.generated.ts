@@ -467,6 +467,10 @@ export interface Goal {
 	createdAt: number;
 	updatedAt: number;
 	tokenBudget?: number;
+	/** Headless auto-continuations spent on this goal. */
+	headlessContinuationCount?: number;
+	/** Host completion-gate state (verification, decisions, no-progress). */
+	hostGate?: unknown;
 }
 
 /** Session goal mode; `mode` is `"exiting"` while a completed goal unwinds. */
@@ -538,7 +542,7 @@ export interface UsageLimitWrapUp {
 export type UsageLimitState = UsageLimitLowPriority | UsageLimitWrapUp;
 
 /** `paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status. */
-export type AdvisorStatus = "running" | "paused" | "quota_exhausted" | "error" | "no_model";
+export type AdvisorStatus = "running" | "paused" | "quota_exhausted" | "error" | "no_model" | "same_model";
 
 /** The model an advisor runs on, by provider and id only; transport fields such as headers are never sent. */
 export interface AdvisorModel {
@@ -984,7 +988,7 @@ export interface PromptAck {
 
 export type AutoCompactionReason = "threshold" | "overflow" | "idle" | "incomplete";
 
-export type AutoCompactionAction = "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
+export type AutoCompactionAction = "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact" | "structured";
 
 export type CacheWarmingPhase = "streaming" | "idle";
 
@@ -1008,6 +1012,8 @@ export interface AgentEndEvent {
 	messageCount?: number;
 	/** False when a continuation or async delivery remains. */
 	isTerminal?: boolean;
+	/** Async-job delivery that produced this run, when one did. */
+	deliveryId?: string;
 	/** The agent finished its turn and resumes only for queued input or background-job results. */
 	yielded?: boolean;
 	/** Non-terminal end whose only possible resume is a background-job result. */
@@ -1329,6 +1335,8 @@ export interface SubagentLifecyclePayload {
 	parentToolCallId?: string;
 	/** The subagent runs as a detached background job. */
 	detached?: boolean;
+	/** How a settled subagent ended, when it did not complete normally. */
+	completionKind?: "completed" | "budget_stop" | "timeout" | "hard_abort";
 }
 
 export interface SubagentProgressPayload {
@@ -1859,6 +1867,15 @@ export interface SetFastModeParams {
 	enabled: boolean;
 }
 
+export interface SetPtcModeParams {
+	mode: "off" | "on" | "auto";
+}
+
+export interface SetPtcModeResult {
+	mode: "off" | "on" | "auto";
+	active: boolean;
+}
+
 export interface SetSlowModeParams {
 	enabled: boolean;
 }
@@ -2214,6 +2231,7 @@ export interface RpcWireCommands {
 	open_session: { params: OpenSessionParams; result: OpenSessionResult };
 	get_state: { params: undefined; result: SessionState };
 	set_fast_mode: { params: SetFastModeParams; result: FastModeResult };
+	set_ptc_mode: { params: SetPtcModeParams; result: SetPtcModeResult };
 	set_slow_mode: { params: SetSlowModeParams; result: SetSlowModeResult };
 	goal: { params: GoalParams; result: GoalResult };
 	set_ask_dialog: { params: SetAskDialogParams; result: SetAskDialogResult };

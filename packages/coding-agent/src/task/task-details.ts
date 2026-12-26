@@ -413,6 +413,7 @@ export interface TaskToolDetails {
 		jobId: string;
 		jobIds?: readonly string[];
 		type: "task";
+		taskToolCallId?: string;
 	};
 }
 

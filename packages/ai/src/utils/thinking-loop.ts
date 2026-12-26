@@ -1,12 +1,13 @@
 /**
- * Thinking-loop guard.
+ * Thinking-loop guard (Gemini, DeepSeek, Grok).
  *
  * Gemini models (notably `gemini-3.5-flash` via OpenRouter) occasionally fall
  * into a degenerate reasoning loop: they re-emit the same paragraph intent over
  * and over with cosmetic wording drift ("Confirming Safety", "Verifying
  * Completion", …), burning the entire output budget without ever calling a tool
  * or answering. The runaway is *not* byte-identical, so a cheap verbatim
- * tail-repeat check alone misses it.
+ * tail-repeat check alone misses it. Grok 4.6 additionally collapses onto a
+ * long planning sentence (including CJK) and repeats it verbatim.
  *
  * This guard watches streamed deltas and, on a match, cuts the attempt off and
  * continues the turn: a follow-up request, with the same options and context
@@ -99,8 +100,9 @@ const EXACT_TAIL_WINDOW = 4096;
 const EXACT_MAX_UNIT = 1024;
 /** New characters between scans. Large deltas are scanned immediately. */
 const EXACT_CHECK_STRIDE = 128;
-/** Short cycles need four repeats covering at least this many characters. */
-const EXACT_SHORT_MAX_UNIT = 60;
+/** Short cycles (≤96, covering the observed 74-character CJK planning sentence)
+ *  need four repeats covering at least this many characters. */
+const EXACT_SHORT_MAX_UNIT = 96;
 const EXACT_SHORT_MIN_REPEATED_CHARS = 180;
 /** Long cycles need at least three repeats covering at least this many chars.
  *  Short cycles that span a line break need it too: those repeat whole lines,

@@ -72,7 +72,7 @@ describe("SessionManager cwd adoption on resume", () => {
 		// New session/fork targets follow the adopted directory, not the launch one.
 		expect(manager.getHeader()?.cwd).toBe(path.resolve(projectB));
 
-		manager.restoreState(snapshot);
+		await manager.restoreState(snapshot);
 		expect(manager.getCwd()).toBe(path.resolve(projectA));
 		expect(manager.getSessionDir()).toBe(path.resolve(sessionsA));
 	});

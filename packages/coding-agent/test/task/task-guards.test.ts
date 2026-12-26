@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { formatResultOutputFallback } from "@oh-my-pi/pi-coding-agent/task";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -78,39 +80,52 @@ function readToolEnd(id: string) {
 
 function createFakeSession(config: FakeSessionConfig = {}): FakeSessionHandle {
 	let abortCount = 0;
+	let promptIndex = 0;
 	const steerCalls: SteerCall[] = [];
+	const listeners: Array<(event: AgentSessionEvent) => void> = [];
 	const { promise: hang, resolve: releaseHang } = Promise.withResolvers<void>();
 	if (!config.hang) releaseHang();
+
+	const emit = (event: AgentSessionEvent) => {
+		for (const listener of [...listeners]) listener(event);
+	};
 
 	const session = {
 		...childSessionDefaults(),
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
-			if (config.events?.length) {
-				const events = config.events;
-				queueMicrotask(() => {
-					for (const event of events) {
-						if (config.stopOnAbort && abortCount > 0) break;
-						listener(event);
-					}
-				});
-			}
-			return () => {};
+			listeners.push(listener);
+			return () => {
+				const index = listeners.indexOf(listener);
+				if (index >= 0) listeners.splice(index, 1);
+			};
 		},
 		prompt: async () => {
-			await hang;
+			promptIndex += 1;
+			if (promptIndex === 1 && config.events?.length) {
+				for (const event of config.events) {
+					if (config.stopOnAbort && abortCount > 0) break;
+					emit(event);
+					await Promise.resolve();
+				}
+			}
+			if (config.hang && promptIndex === 1) await hang;
 			return true;
 		},
 		waitForIdle: async () => {
-			await hang;
+			if (config.hang && promptIndex === 1) await hang;
 		},
 		sendUserMessage: async (content: string, options?: SteerCall["options"]) => {
 			steerCalls.push({ content: String(content), options });
 		},
 		getLastAssistantMessage: () => (config.lastAssistantMessage ?? undefined) as never,
+		hasPendingAsyncWork: () => false,
+		getAsyncJobSnapshot: () => null,
+		settleAsyncWork: async () => {},
 		abort: async () => {
 			abortCount += 1;
 			releaseHang();
 		},
+		dispose: async () => {},
 	};
 	return {
 		session: session as unknown as AgentSession,
@@ -123,7 +138,7 @@ async function runGuard(id: string, config: FakeSessionConfig, overrides?: Recor
 	const handle = createFakeSession(config);
 	mockCreateAgentSession(handle.session);
 	const settings = Settings.isolated({ "task.maxRuntimeMs": 0, ...overrides });
-	const result = await runSubprocess(executorOptions(id, { settings }));
+	const result = await runSubprocess(executorOptions(id, { settings, keepAlive: false }));
 	return { result, ...handle };
 }
 
@@ -131,7 +146,12 @@ const assistantTurns = (count: number) => Array.from({ length: count }, () => as
 const report = () => yieldEnd({ ok: true }, "tool-yield");
 
 describe("runSubprocess request guards", () => {
-	afterEach(() => vi.restoreAllMocks());
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+	});
 
 	it("counts assistant requests without steering below the budget", async () => {
 		const { result, steerCalls } = await runGuard("guard-count", { events: [...assistantTurns(3), report()] });

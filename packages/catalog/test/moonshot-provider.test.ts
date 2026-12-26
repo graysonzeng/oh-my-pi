@@ -107,6 +107,23 @@ it("prices K3 cache writes at the five-minute rate even when the upstream row om
 	expect(cost).toMatchObject({ cacheWrite: 3, total: 3 });
 });
 
+it("keeps OpenAI-compatible sampling for official Moonshot K3", async () => {
+	const discovered = (await discover("kimi-k3")).get("kimi-k3");
+	if (!discovered) throw new Error("Missing Moonshot K3 model");
+	const supportsSampling = (overrides: Partial<ModelSpec<"openai-completions">>): boolean =>
+		buildModel({ ...discovered, ...overrides }).compat.supportsSamplingParams;
+
+	expect(supportsSampling({})).toBe(true);
+	expect(supportsSampling({ baseUrl: "https://api.moonshot.cn/v1?region=cn" })).toBe(true);
+	expect(supportsSampling({ id: "kimi-k2.7-code", name: "Kimi K2.7 Code" })).toBe(true);
+	expect(supportsSampling({ provider: "openrouter", baseUrl: "https://openrouter.ai/api/v1" })).toBe(true);
+	expect(supportsSampling({ provider: "custom", baseUrl: "https://api.moonshot.ai/v1" })).toBe(true);
+	expect(supportsSampling({ baseUrl: "https://proxy.example/v1/api.moonshot.ai" })).toBe(true);
+	expect(
+		supportsSampling({ id: "kimi-for-coding", provider: "kimi-code", baseUrl: "https://api.kimi.com/coding/v1" }),
+	).toBe(true);
+});
+
 it("enriches unbundled K2 and K3 aliases only after building their discovery rows", async () => {
 	const k3Id = "kimi-k3-turbo";
 	const k2Id = "kimi-k2.6-turbo";

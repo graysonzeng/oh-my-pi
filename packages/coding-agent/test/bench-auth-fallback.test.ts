@@ -434,7 +434,7 @@ describe("bench service tier", () => {
 			"flex",
 			"priority",
 			"priority",
-			{ openai: "priority", anthropic: "priority", google: "priority", devin: "priority" },
+			{ openai: "priority", anthropic: "priority", google: "priority", devin: "priority", xai: "priority" },
 		],
 		["none", undefined, undefined, {}],
 		[undefined, undefined, undefined, {}],
@@ -446,6 +446,7 @@ describe("bench service tier", () => {
 						"tier.openai": setting,
 						"tier.anthropic": "none",
 						"tier.google": "none",
+						"tier.xai": "none",
 					});
 		const registry = registryOf([fakeModel("openai-codex", "gpt-5.5")], ["openai-codex"]);
 		let wire: SimpleStreamOptions["serviceTier"];

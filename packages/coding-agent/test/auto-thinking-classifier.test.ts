@@ -4,7 +4,7 @@ import * as ai from "@oh-my-pi/pi-ai";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { classifyDifficulty } from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
+import { classifyDifficulty, countRecentToolResultErrors } from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -292,28 +292,74 @@ describe("auto thinking classifier helpers", () => {
 
 	it("keeps persistent out of automatic and capped task efforts, even above max on the selector", () => {
 		const astra = getBundledModel("openai-codex", "gpt-6.3-astra")!;
-		expect(resolveTaskEffortLevel(astra, "hi")).toBe(Effort.Max);
+		expect(resolveTaskEffortLevel(astra, "hi")).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(astra, "max")).toBe(Effort.Max);
 		expect(clampAutoThinkingEffort(astra, Effort.Max)).toBe(Effort.Max);
 		expect(clampThinkingLevelToCeiling(astra, Effort.Persistent, Effort.Max)).toBe(Effort.Max);
 		expect(clampThinkingLevelToCeiling(astra, Effort.Persistent, Effort.High)).toBe(Effort.High);
 	});
 
-	it("maps task effort selectors onto each model's supported thinking range", () => {
-		// hi = model ceiling; lo = floor; med = lower-middle of the supported range.
+	it("resolves task effort to canonical thinking levels and defaults unrecognized input to high", () => {
 		const xhigh = ladder(XHIGH_LADDER);
-		expect(resolveTaskEffortLevel(xhigh, "hi")).toBe(Effort.XHigh);
-		expect(resolveTaskEffortLevel(xhigh, "lo")).toBe(Effort.Low);
-		expect(resolveTaskEffortLevel(xhigh, "med")).toBe(Effort.Medium);
-		const sonnetEfforts = sonnet.thinking?.efforts ?? [];
-		expect(resolveTaskEffortLevel(sonnet, "hi")).toBe(sonnetEfforts.at(-1));
-		expect(resolveTaskEffortLevel(sonnet, "lo")).toBe(sonnetEfforts[0]);
-		expect(() => resolveTaskEffortLevel(ladder([Effort.High]), "hi", Effort.Low)).toThrow(
+		expect(resolveTaskEffortLevel(xhigh, "high")).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(xhigh, "hi")).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(xhigh, "lo")).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(xhigh, "med")).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(xhigh, undefined)).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(xhigh, "garbage")).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(xhigh, "low")).toBe(Effort.Low);
+		expect(resolveTaskEffortLevel(xhigh, "medium")).toBe(Effort.Medium);
+		expect(resolveTaskEffortLevel(xhigh, "xhigh")).toBe(Effort.XHigh);
+		expect(resolveTaskEffortLevel(xhigh, "max")).toBe(Effort.XHigh);
+
+		expect(resolveTaskEffortLevel(sonnet, "hi")).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(sonnet, "lo")).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(sonnet, "low")).toBe(Effort.Low);
+
+		const highOnly = ladder([Effort.High]);
+		expect(() => resolveTaskEffortLevel(highOnly, "high", Effort.Low)).toThrow(
 			"mock/mock-high has no supported thinking effort at or below task.maxEffort=low",
 		);
+		expect(resolveTaskEffortLevel(highOnly, "xhigh", Effort.High)).toBe(Effort.High);
+
 		// No controllable effort surface → undefined, so the spawn keeps its default selector.
 		expect(resolveTaskEffortLevel(devinModel, "hi")).toBeUndefined();
-		// No model at all → full canonical range.
-		expect(resolveTaskEffortLevel(undefined, "lo")).toBe(Effort.Minimal);
-		expect(resolveTaskEffortLevel(undefined, "hi")).toBe(Effort.Max);
+		expect(resolveTaskEffortLevel(undefined, undefined)).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(undefined, "hi")).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(undefined, "max")).toBe(Effort.Max);
+	});
+
+	it("counts only the latest eight tool-result errors and ignores other roles", () => {
+		const results = Array.from({ length: 9 }, () => ({ role: "toolResult", isError: true }));
+		expect(countRecentToolResultErrors([...results, { role: "user" }, { role: "toolResult", isError: true }])).toBe(
+			8,
+		);
+		expect(countRecentToolResultErrors([{ role: "toolResult" }, { role: "toolResult", isError: true }])).toBe(1);
+	});
+
+	it("wraps the judge request with normalized adaptive signals and omits the envelope otherwise", async () => {
+		const { deps, seen } = localFixture("qwen2.5-1.5b", "trivial");
+
+		await classifyDifficulty(
+			{ request: "rename the helper" },
+			{
+				...deps,
+				adaptiveContext: {
+					agentRole: "sub",
+					recentToolFailures: 2.9,
+					contextUsagePercent: 41.7,
+					deadlineRemainingMs: Number.NaN,
+				},
+			},
+		);
+		expect(seen.prompt).toContain("agent_role: sub");
+		expect(seen.prompt).toContain("recent_tool_failures: 2");
+		expect(seen.prompt).toContain("context_usage_percent: 41");
+		expect(seen.prompt).not.toContain("deadline_remaining_ms");
+		expect(seen.prompt).toContain("rename the helper");
+
+		seen.prompt = "";
+		await classifyDifficulty({ request: "rename the helper" }, deps);
+		expect(seen.prompt).not.toContain("agent_role:");
 	});
 });

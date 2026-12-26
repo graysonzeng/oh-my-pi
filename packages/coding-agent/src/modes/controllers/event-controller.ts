@@ -11,6 +11,7 @@ import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
+import { isSkippedSyntheticResult } from "../../presentation/tool-status";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import { compactionLabel } from "../../session/compaction/labels";
@@ -654,8 +655,9 @@ export class EventController {
 			ttsr_triggered: e => this.#handleTtsrTriggered(e),
 			todo_reminder: e => this.#handleTodoReminder(e),
 			todo_auto_clear: e => this.#handleTodoAutoClear(e),
-			// The panel refreshes itself: from `todo` and `eval` tool results, and directly on `/todo`.
-			todo_updated: async () => {},
+			todo_updated: async e => {
+				this.ctx.setTodos(e.phases);
+			},
 			irc_message: e => this.#handleIrcMessage(e),
 			notice: e => this.#handleNotice(e),
 			model_changed: async () => {
@@ -2558,6 +2560,10 @@ export class EventController {
 						// Creating either component now would lock the read into the wrong shape.
 						continue;
 					}
+					// Track args for EVERY read (grouped and full) so an end-before-start
+					// completion can reapply the grouping decision instead of dropping
+					// the result into the wrong card.
+					this.#trackReadToolCall(content.id, content.arguments);
 					if (readArgsCollapseIntoGroup(content.arguments)) {
 						const existing = this.ctx.pendingTools.get(content.id);
 						if (existing) {
@@ -2575,6 +2581,9 @@ export class EventController {
 							this.#toolTimelineComponents.set(content.id, group);
 							this.#settleHeldCompletionIfPresent(content.id, group);
 						}
+						// A held completion for this read (its end event outran the
+						// streamed block) settles now that the group exists.
+						this.#settleHeldReadCompletionIfAny(content.id);
 						continue;
 					}
 					// Other internal-URL reads fall through to a tool card below.
@@ -2914,11 +2923,15 @@ export class EventController {
 			}
 			if (renderToolName === "read" && readArgsCollapseIntoGroup(event.args)) {
 				this.#trackReadToolCall(event.toolCallId, event.args);
-				const group = this.#getReadGroup();
-				group.updateArgs(event.args, event.toolCallId, this.ctx.streamingMessage?.timestamp);
-				this.ctx.pendingTools.set(event.toolCallId, group);
-				this.#toolTimelineComponents.set(event.toolCallId, group);
-				this.#settleHeldCompletionIfPresent(event.toolCallId, group);
+				if (!this.#toolTimelineComponents.has(event.toolCallId)) {
+					const group = this.#getReadGroup();
+					group.updateArgs(event.args, event.toolCallId, this.ctx.streamingMessage?.timestamp);
+					this.ctx.pendingTools.set(event.toolCallId, group);
+					this.#toolTimelineComponents.set(event.toolCallId, group);
+					this.#settleHeldCompletionIfPresent(event.toolCallId, group);
+				}
+				// A held completion (end outran start) settles now that the group exists.
+				this.#settleHeldReadCompletionIfAny(event.toolCallId);
 				this.#startToolApprovalPreview(event.toolCallId);
 				return;
 			}
@@ -3126,6 +3139,21 @@ export class EventController {
 		}
 	}
 
+	/**
+	 * Settle a held read completion against the component that was just created
+	 * for its call id (grouped or full) — see {@link #orphanedToolCompletions}.
+	 * Resolves the component from `pendingTools` because the creation site owns
+	 * the card; unknown ids stay observable instead of silently dropped.
+	 */
+	#settleHeldReadCompletionIfAny(toolCallId: string): void {
+		const event = this.#orphanedToolCompletions.get(toolCallId);
+		if (event?.toolName !== "read") return;
+		this.#orphanedToolCompletions.delete(toolCallId);
+		const component = this.ctx.pendingTools.get(toolCallId);
+		if (!component) return;
+		this.#settleHeldCompletion(component, event);
+	}
+
 	async #handleToolExecutionEnd(event: Extract<AgentSessionEvent, { type: "tool_execution_end" }>): Promise<void> {
 		// `createAbortedToolResult` emits start/end after an error/aborted
 		// assistant message. The matching card was deliberately retracted at
@@ -3187,7 +3215,7 @@ export class EventController {
 		if (event.toolName === "eval" && hasNestedTodo(event.result.details)) {
 			this.ctx.setTodos(this.ctx.viewSession.getTodoPhases());
 		}
-		if (event.toolName === "todo" && event.isError) {
+		if (event.toolName === "todo" && event.isError && !isSkippedSyntheticResult(event.result)) {
 			const textContent = event.result.content.find(
 				(content: { type: string; text?: string }) => content.type === "text",
 			)?.text;
@@ -3592,8 +3620,8 @@ export class EventController {
 			compactionLabel(method, phase, currentTheme().symbols, facts?.trigger);
 		if (event.aborted) {
 			this.ctx.showStatus(`${label("pending")} cancelled`);
-		} else if (event.action === "shake" || event.action === "spotlight") {
-			// Model-only edits leave the existing chat and pending reply in place.
+		} else if (event.action === "shake" || event.action === "spotlight" || event.action === "structured") {
+			// Model-only / in-place edits leave the existing chat and pending reply in place.
 			if (event.errorMessage) {
 				if (!event.skipped) this.ctx.statusLine.refresh();
 				this.ctx.showWarning(event.errorMessage);

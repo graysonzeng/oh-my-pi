@@ -6,7 +6,14 @@ import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/p
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
 import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-rescope";
-import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
+import {
+	applyMemoryPackageFile,
+	exportMemoryPackage,
+	memoryStatsUnavailableMessage,
+	parseMemoryImportApplyArgs,
+	previewMemoryPackageFile,
+	resolveMemoryBackend,
+} from "../memory-backend";
 import type { InteractiveModeContext } from "../modes/types";
 import { continuesConversation } from "../modes/utils/conversation-position";
 import { feedback } from "../modes/view-model/chrome/status-notice";
@@ -443,13 +450,45 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 			await runtime.output(payload ?? memoryStatsUnavailableMessage(backend.id, verb));
 			return;
 		}
+		case "export": {
+			const dest = command.args.trim().split(/\s+/).slice(1).join(" ").trim() || undefined;
+			const result = await exportMemoryPackage(backend, { agentDir, cwd, session }, dest);
+			await runtime.output(result.text);
+			return;
+		}
+		case "import-preview": {
+			const filePath = command.args.trim().split(/\s+/).slice(1).join(" ").trim();
+			if (!filePath) return usage("Usage: /memory import-preview <path>", runtime);
+			await runtime.output(await previewMemoryPackageFile(backend, { agentDir, cwd, session }, filePath));
+			return;
+		}
+		case "import-apply": {
+			const parsed = parseMemoryImportApplyArgs(command.args.trim().split(/\s+/).slice(1));
+			if (!parsed.filePath) {
+				return usage(
+					"Usage: /memory import-apply <path> [--confirm-cross-scope=<binding>] [--replace-system]",
+					runtime,
+				);
+			}
+			await runtime.output(
+				await applyMemoryPackageFile(backend, { agentDir, cwd, session }, parsed.filePath, {
+					confirmCrossScope: parsed.confirmCrossScope,
+					confirmBinding: parsed.confirmBinding,
+					replaceSystemArtifacts: parsed.replaceSystemArtifacts,
+				}),
+			);
+			return;
+		}
 		case "mm":
 			return usage(
 				"Mental-model maintenance via /memory mm is unsupported in ACP mode; use the hindsight HTTP API directly.",
 				runtime,
 			);
 		default:
-			return usage("Usage: /memory <view|stats|diagnose|clear|reset|enqueue|rebuild|queue|sync>", runtime);
+			return usage(
+				"Usage: /memory <view|stats|diagnose|clear|reset|enqueue|rebuild|queue|sync|export|import-preview|import-apply>",
+				runtime,
+			);
 	}
 }
 
@@ -852,6 +891,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			reset: "Alias for clear",
 			enqueue: "Enqueue memory consolidation maintenance",
 			rebuild: "Alias for enqueue",
+			export: "Export traversable memory records (optional path)",
+			"import-preview": "Preview a memory export package without applying",
+			"import-apply": "Apply a previewed export (same scope; --confirm-cross-scope=<binding> for others)",
 			"mm list": "List mental models on the active bank",
 			"mm show": "Show one mental model (id required)",
 			"mm refresh": "Refresh auto-refresh models bank-wide, or one model by id",

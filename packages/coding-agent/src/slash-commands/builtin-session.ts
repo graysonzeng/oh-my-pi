@@ -36,7 +36,7 @@ import {
 	selectChangelogEntries,
 } from "../utils/changelog";
 import { jobDisplayLabel } from "../async/job-label";
-import { buildContextReportText } from "./helpers/context-report";
+import { appendContextDiagnosisSections, buildContextReportText } from "./helpers/context-report";
 import { formatCoarseDuration } from "../modes/view-model/chrome/format";
 import { shortenEmbeddedPaths } from "../utils/render-utils";
 import { truncateToWidth } from "../utils/text-width";
@@ -750,7 +750,8 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			return `Context: ${Math.round(usage.percent)}% (${usage.tokens.toLocaleString()}/${usage.contextWindow.toLocaleString()})`;
 		},
 		handle: async (_command, runtime) => {
-			await runtime.output(await buildContextReportText(runtime));
+			const base = await buildContextReportText(runtime);
+			await runtime.output(await appendContextDiagnosisSections(runtime, base));
 		},
 		handleTui: thenClear(ctx => ctx.handleContextCommand()),
 	},

@@ -377,6 +377,11 @@ describe("AgentSession auto-compaction progress guard", () => {
 		// getContextBreakdown fell back to the stale run-start figure and tripped the
 		// no-progress warning although compaction had shrunk the context.
 		activateOngoingGoal("in-flight-snapshot");
+		// Pin the pre-change default threshold (contextWindow − max(15%, reserve)
+		// = 170k on the 200k window) so the ~150k in-flight prompt stays below it.
+		session.settings.override("compaction.thresholdTokens", 170_000);
+		session.settings.override("compaction.thresholdPercent", -1);
+		session.settings.override("compaction.methodOrder", ["soft"]);
 		const resume = vi.spyOn(session.agent, "continue").mockResolvedValue();
 		// Gate the initial prompt so the snapshot survives the compaction; the second
 		// prompt call is the scheduled auto-continue.
@@ -415,6 +420,9 @@ describe("AgentSession auto-compaction progress guard", () => {
 		// An in-flight response assembled before the compaction lands past the rebase
 		// cutoff with pre-compaction usage; position-based freshness let it out-rank
 		// the rebased estimate and report a phantom overflow.
+		session.settings.override("compaction.methodOrder", ["soft"]);
+		session.settings.override("compaction.thresholdTokens", 180_000);
+		session.settings.override("compaction.thresholdPercent", -1);
 		seedPriorTurns();
 		activateOngoingGoal("stale-anchor");
 		const gate = Promise.withResolvers<void>();
@@ -424,13 +432,14 @@ describe("AgentSession auto-compaction progress guard", () => {
 			return gate.promise as never;
 		});
 		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const compactionDone = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") compactionDone.resolve();
-		});
 
 		const inFlight = session.prompt("x".repeat(600_000));
 		await firstPromptCall.promise;
+		// Ignore any maintenance completed before this request actually started.
+		const compactionDone = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end" && event.result) compactionDone.resolve();
+		});
 		const trigger = highUsage();
 		emitTurn(trigger);
 		await compactionDone.promise;

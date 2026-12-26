@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { TaskTool } from "../../src/task/index";
-import { isScoutSpawnable } from "../../src/task/spawn-policy";
+import { isScoutSpawnable, isSonicSpawnable } from "../../src/task/spawn-policy";
 import { getTaskSchema } from "../../src/task/types";
 import { mockDiscovery, taskSession, testAgent } from "../helpers/Ucodingagen10";
 
@@ -41,4 +41,17 @@ it.each([false, true])("omits scout from the task description only when disabled
 	expect(tool.description).toContain("- `reviewer`: Reviewer.");
 	if (disabled) expect(tool.description).not.toContain("scout");
 	else expect(tool.description).toContain("- `scout`:");
+});
+
+it("gates sonic spawnability on disabledAgents and spawns", () => {
+	expect(isSonicSpawnable(undefined, "*")).toBe(true);
+	expect(isSonicSpawnable(["sonic"], "*")).toBe(false);
+	expect(isSonicSpawnable(undefined, "scout,reviewer")).toBe(false);
+	expect(isSonicSpawnable(undefined, "sonic,task")).toBe(true);
+});
+
+it("routes mechanical implementation to sonic when sonic is spawnable", async () => {
+	mockDiscovery([testAgent("scout"), { ...testAgent("reviewer"), description: "Reviewer." }]);
+	const tool = await TaskTool.create(taskSession({ ...settings, "task.disabledAgents": [] }));
+	expect(tool.description).toContain("Delegated mechanical implementation uses `sonic`");
 });

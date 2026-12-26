@@ -414,6 +414,35 @@ function serviceDirectory(cwd: string | undefined, sessionCwd: string): string {
 	return path.isAbsolute(requested) ? requested : resolveToCwd(requested, sessionCwd);
 }
 
+/** Host and timeout configure a probe; neither requests one on its own. */
+export function parseReadyConditions(source: {
+	log?: unknown;
+	port?: unknown;
+}): { log?: string; port?: number } | undefined {
+	const rawLog = source.log ?? undefined;
+	if (rawLog !== undefined && typeof rawLog !== "string") {
+		throw new ToolError("ready.log must be a string");
+	}
+	const log = rawLog || undefined;
+	const port = source.port ?? undefined;
+	if (port !== undefined && (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65_535)) {
+		throw new ToolError("ready.port must be an integer from 1 to 65535");
+	}
+	if (log === undefined && port === undefined) return undefined;
+	return { log, port };
+}
+
+export function normalizeServiceReady(ready?: ServiceReady): ServiceReady | undefined {
+	if (!ready) return undefined;
+	const conditions = parseReadyConditions({ log: ready.log?.trim(), port: ready.port });
+	if (!conditions) return undefined;
+	return {
+		...conditions,
+		host: ready.host?.trim() || undefined,
+		timeout: Number.isFinite(ready.timeout) ? ready.timeout : undefined,
+	};
+}
+
 /**
  * Start a session-owned service and wait for its requested readiness condition.
  * `readyInterrupt` ends only the readiness wait, after the daemon acknowledged
@@ -434,10 +463,7 @@ export async function startService(
 }> {
 	if (!cfgLaunchEnabled.get(session.settings)) throw new ToolError("Service launch is disabled in this session.");
 	if (!SERVICE_NAME.test(params.name)) throw new ToolError(SERVICE_NAME_RULE);
-	const ready = params.ready;
-	if (ready?.port !== undefined && (!Number.isInteger(ready.port) || ready.port < 1 || ready.port > 65_535))
-		throw new ToolError("ready.port must be an integer from 1 to 65535");
-	if (ready && !ready.log && ready.port === undefined) throw new ToolError("ready requires log or port");
+	const ready = normalizeServiceReady(params.ready);
 	if (ready?.log) {
 		try {
 			new RegExp(ready.log, DAEMON_OUTPUT_PATTERN_FLAGS);

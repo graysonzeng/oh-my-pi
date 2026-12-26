@@ -26,6 +26,7 @@ import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
 import { kCursorExecResolved, kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -1443,10 +1444,9 @@ describe("AgentSession retry delay cap", () => {
 				expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true })]);
 				return;
 			}
-			expect(lastAssistant(session)).toMatchObject({
-				stopReason: "error",
-				errorMessage: expect.stringContaining(MODEL_DENIAL),
-			});
+			const terminal = lastAssistant(session);
+			expect(terminal.stopReason).toBe("error");
+			expect(terminal.errorMessage).toContain(MODEL_DENIAL);
 			expect(events("auto_retry_end")).toEqual([
 				expect.objectContaining({ success: false, finalError: MODEL_DENIAL }),
 			]);
@@ -2042,6 +2042,19 @@ describe("AgentSession retry delay cap", () => {
 			name: "Copilot Grok Responses closes",
 			model: "github-copilot/grok-4.6",
 			errorMessage: "OpenAI responses stream closed before a terminal response event was received",
+		},
+		{
+			name: "Grok Completions closes across custom providers",
+			model: {
+				...(() => {
+					const base = getBundledModel("xai", "grok-4.6");
+					if (!base) throw new Error("Expected bundled Grok 4.6 test model to exist");
+					return base;
+				})(),
+				provider: "gateway",
+				api: "openai-completions" as const,
+			},
+			errorMessage: "OpenAI completions stream closed before a finish_reason was received",
 		},
 	])("caps repeated $name after streamed thinking at one retry", async ({ model, errorMessage }) => {
 		const { session, requested, events } = await run({

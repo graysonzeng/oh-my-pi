@@ -187,8 +187,9 @@ describe("SessionMaintenance.contextFitsModel", () => {
 				},
 			},
 		});
-		// ~25,000 tokens the remote compaction summarized and the archive's readers still read.
-		sessionManager.appendMessage(user("y".repeat(100_000), 1));
+		// ~40,000 tokens the remote compaction summarized and the archive's readers still read
+		// (sized so 60% of DeepSeek's 60% threshold + 40,000 overflows the 59,800 budget).
+		sessionManager.appendMessage(user("y".repeat(160_000), 1));
 		const keptId = sessionManager.appendMessage(user("Kept question.", 2));
 		const compactionItem = { type: "compaction", encrypted_content: "native-state" };
 		sessionManager.appendCompaction("Remote compaction placeholder", undefined, keptId, 4_000, {

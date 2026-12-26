@@ -165,8 +165,17 @@ describe("task.batch schema gating", () => {
 		expect(tool.description).not.toContain("`effort`");
 
 		cfgTaskEnableEffort.override(session.settings, true);
-		expect(effort()).toBeDefined();
+		const schema = effort();
+		expect(schema).toBeDefined();
 		expect(tool.description).toContain("`effort`");
+		if (!batch) {
+			expect(schema).toEqual(expect.objectContaining({ type: "string" }));
+			const effortJson = JSON.stringify(schema);
+			expect(effortJson).toContain("minimal");
+			expect(effortJson).toContain("xhigh");
+			expect(effortJson).not.toContain('"enum"');
+			expect(effortJson).not.toContain('"hi"');
+		}
 	});
 
 	it("keeps isolation boolean-only in the batch item schema, and hides it in plan mode", async () => {
@@ -570,7 +579,7 @@ describe("task.batch spawning", () => {
 		await run({ "task.batch": true }, batch);
 		await run({ "task.batch": true, "task.enableEffort": true }, batch);
 
-		expect(spawns.map(spawn => spawn.effort)).toEqual([undefined, undefined, "hi"]);
+		expect(spawns.map(spawn => spawn.effort as string | undefined)).toEqual([undefined, undefined, "hi"]);
 	});
 
 	it("keeps a long result inline when no readable output artifact exists", async () => {

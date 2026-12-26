@@ -49,6 +49,7 @@ import type { ExtensionHostUIContext } from "../../extensibility/extensions/runn
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
+import { appendEntryViaOrdinaryAcceptanceSink } from "../../latency/ordinary-acceptance-sink";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import type { SessionUiTeardown } from "../../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
@@ -396,7 +397,7 @@ export class ExtensionUiController {
 			sendMessage: this.#sendExtensionMessage,
 			sendUserMessage: this.#sendExtensionUserMessage,
 			appendEntry: (customType, data) => {
-				sessionManager.appendCustomEntry(customType, data);
+				appendEntryViaOrdinaryAcceptanceSink(this.ctx.session, customType, data);
 			},
 			setLabel: (targetId, label) => {
 				sessionManager.appendLabelChange(targetId, label);

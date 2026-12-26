@@ -13,6 +13,7 @@ import {
 	dedupeEphemeralReply,
 	BTW_INJECT_MESSAGE_TYPE,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	isEmptyAssistantStop,
 	operatorTitleText,
 	replaceLlmImagesWithText,
 	SKILL_PROMPT_MESSAGE_TYPE,
@@ -480,4 +481,58 @@ describe("dedupeEphemeralReply", () => {
 			`${"a".repeat(8)}😀${suffix}`,
 		);
 	});
+});
+
+describe("isEmptyAssistantStop", () => {
+	const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const interruptedUsage: AssistantMessage["usage"] = {
+		...zero,
+		totalTokens: 0,
+		cost: { ...zero, total: 0 },
+	};
+
+	function stopAssistant(
+		content: AssistantMessage["content"],
+		stopReason: AssistantMessage["stopReason"] = "stop",
+	): AssistantMessage {
+		return {
+			role: "assistant",
+			content,
+			api: "openai-completions",
+			provider: "openai",
+			model: "gpt-5.4",
+			usage: interruptedUsage,
+			stopReason,
+			timestamp: 1,
+		};
+	}
+
+	it("retries unsigned thinking-only stops", () => {
+		expect(
+			isEmptyAssistantStop(stopAssistant([{ type: "thinking", thinking: "I should inspect the next file." }])),
+		).toBe(true);
+	});
+
+	it("accepts a provider-authenticated thinking signature as output", () => {
+		expect(
+			isEmptyAssistantStop(stopAssistant([{ type: "thinking", thinking: "", thinkingSignature: "sig_anthropic" }])),
+		).toBe(false);
+	});
+
+	it.each(["reasoning_content", "reasoning", "reasoning_text"] as const)(
+		"treats OpenAI reasoning field name %s as unsigned thinking",
+		signature => {
+			expect(
+				isEmptyAssistantStop(
+					stopAssistant([
+						{
+							type: "thinking",
+							thinking: "I should inspect the next file.",
+							thinkingSignature: signature,
+						},
+					]),
+				),
+			).toBe(true);
+		},
+	);
 });

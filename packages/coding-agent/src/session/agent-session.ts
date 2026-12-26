@@ -21,6 +21,7 @@ import { scheduler } from "node:timers/promises";
 import { isPromise } from "node:util/types";
 
 import {
+	ADMIT_TOOL_RESULT_TERMINAL,
 	type AfterToolCallContext,
 	type AfterToolCallResult,
 	type Agent,
@@ -59,6 +60,7 @@ import {
 	generateBranchSummary,
 	getMessageFromEntry,
 	messageEstimateVersion,
+	resolveBudgetReserveTokens,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AnthropicFallbackCreditHandle,
@@ -106,6 +108,7 @@ import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cac
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import {
 	type CursorExecResolvedCarrier,
 	isSideRequestStart,
@@ -121,7 +124,8 @@ import { canCacheMidTurnSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-c
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
-import { EditStore, type PowerAssertionOptions } from "@oh-my-pi/pi-natives";
+import { EditStore, type PowerAssertion, type PowerAssertionOptions } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import {
 	$env,
 	escapeXmlText,
@@ -147,7 +151,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
-import { frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
+import { frameDataBytesBudget, providerImageBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import {
 	expandUnwrappedPastes,
@@ -181,6 +185,7 @@ import {
 } from "../async";
 import { planParallel } from "../auto-parallel/planner";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
+import { countRecentToolResultErrors } from "../auto-thinking/classifier";
 import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { SessionAccountPoolScope } from "../config/account-pools";
@@ -188,6 +193,7 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
+	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	type ResolvedModelRoleValue,
@@ -203,13 +209,21 @@ import {
 	type ModelSpeed,
 	serviceTierSettingToTier,
 } from "../config/service-tier";
-import { combine, type SettingsScope } from "../config/registry";
+import { combine, lookup, type SettingsScope } from "../config/registry";
 import { type Settings, withActiveSettings } from "../config/settings";
+import {
+	cfgAdvisorAllowSameModel,
+	cfgConsultAllowSameModel,
+	cfgConsultEnabled,
+	cfgConsultModel,
+	cfgTierXai,
+} from "../config/workflow-settings";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { RequestMonitor } from "./request-trace";
 import { releaseAgentHandles } from "../eval/agent-bridge";
 import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
+import { NestedToolScheduler } from "../eval/js/nested-scheduler";
 import { type MentionablePrelude, mentionedPrelude, switchPrelude } from "../eval/mentionable-preludes";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import { livePythonKernelsOwnedBy, type PythonResult } from "../eval/py/executor";
@@ -262,6 +276,13 @@ import {
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
+import {
+	adjacentShadow,
+	DSH_GOAL_HASH_SHADOW_CUSTOM_TYPE,
+	type GoalHashResetReason,
+	type GoalHashShadowV1,
+	hashGoalFinalString,
+} from "../goals/hash";
 import { GoalRuntime } from "../goals/runtime";
 import type { GoalModeState, GoalTokenUsage } from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
@@ -314,6 +335,63 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { SessionSecrets } from "../secrets/session-secrets";
 import { hasLiveOwnedService } from "../launch/services";
+import {
+	backgroundArmIdFromArms,
+	buildLatencyRolloutDecision,
+	DSH_ARM_IDS,
+	deriveLatencyCombination,
+	freezeLatencyArmSnapshot,
+	LATENCY_ARM_IDS,
+	LATENCY_ARM_SETTINGS,
+	type LatencyArmId,
+	type LatencyArmSnapshotV1,
+	type LatencyRolloutDecisionV1,
+	resolveLatencyArmsFromSettings,
+} from "../latency/arms";
+import {
+	applyAssignedDshArms,
+	DSH_DIMENSION_EXPERIMENT,
+	type DshAssignmentV1,
+	type DshExperimentId,
+	intentEventId,
+	metricsEventId,
+} from "../latency/assignment";
+import {
+	buildParentFinalVerificationDetails,
+	canRecordTrustedParentFinal,
+	ordinaryVerifierFromParentFinal,
+	type ParentFinalVerificationDetails,
+	type ParentFinalVerificationObservation,
+	type ParentFinalVerificationSource,
+	type ParentFinalVerificationStatus,
+	PARENT_FINAL_VERIFICATION_MESSAGE_TYPE,
+	parseParentFinalVerificationDetails,
+} from "../latency/parent-final-verification";
+import {
+	type AcceptanceAuthority,
+	buildAcceptanceContractRef,
+	resolveAttemptId,
+	resolveEpisodeRootFromBranch,
+	type TaskAttemptIdentity,
+} from "../latency/task-episode";
+import {
+	RUNTIME_BUILD_IDENTITY_CUSTOM_TYPE,
+	type RuntimeBuildIdentityV1,
+	runtimeBuildIdentityRef,
+} from "../latency/runtime-build-identity";
+import {
+	buildOrdinarySessionObservationJoin,
+	computeLatencyCohortMetrics,
+	deriveLatencyCohortKey,
+	LATENCY_BASELINE_COHORT_KEY,
+	LatencyRolloutCohortStore,
+	type OrdinarySessionObservationJoinV1,
+	replayObservations,
+	resolveOrdinaryLatencyObservationFields,
+	summarizeDshDimensionMetrics,
+	summarizeLatencyCohort,
+} from "../latency/rollout-cohort";
+import { sha256Hex } from "../workflow/optimization-receipt";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import {
 	type AgentRef,
@@ -333,7 +411,7 @@ import {
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
-import type { ImageAttachmentEntry, ToolSession } from "../tools";
+import type { ImageAttachmentEntry, NestedToolExecutionEvent, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
@@ -366,6 +444,8 @@ import {
 import { toolCommandDispatches } from "../tools/tool-commands";
 import { PROPOSE_COMMAND_NAME, REJECT_COMMAND_NAME } from "../tools/details/resolve";
 import { supportsExternalThinking } from "../tools/think";
+import { resolveConsultSelection } from "../tools/consult-model";
+import { type ConsultDetails, type ConsultUsage, resetConsultSession, resetConsultTurn } from "../tools/consult-state";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
@@ -561,6 +641,7 @@ import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	TAN_RESULT_MESSAGE_TYPE,
 	RESTORED_SUBAGENTS_MESSAGE_TYPE,
+	invalidateConvertToLlmArrayCache,
 	isEmptyErrorTurn,
 	isInterruptReason,
 	titleContextWordCount,
@@ -615,6 +696,13 @@ import {
 	SessionAdvisors,
 	type SessionAdvisorsHost,
 } from "./session-advisors";
+import {
+	applyContextBudgetCandidate,
+	type DescriptorPlacementDecision,
+	type OrdinaryTaskObligation,
+	type ResolvedModelOptimization,
+	type SessionContextStrategy,
+} from "../model-optimization";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import { buildSessionContext, getRestorableSessionModels, isTranscriptEntry } from "./session-context";
 import { SHAKE_DELTA_TYPE } from "./shake-delta";
@@ -715,6 +803,7 @@ import {
 	type SessionToolsHost,
 	type SkillVisibilitySnapshot,
 } from "./session-tools";
+import { effectiveCompactionSettings } from "./context-strategy-experiment";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
@@ -844,6 +933,7 @@ import { cfgTtsrJudge } from "../export/ttsr-settings";
 /** Advisor settings whose edit toggles or rebuilds a running advisor. */
 const cfgAdvisorRuntimeInputs = combine({
 	enabled: cfgAdvisorEnabled,
+	allowSameModel: cfgAdvisorAllowSameModel,
 	maxNotesPerUpdate: cfgAdvisorMaxNotesPerUpdate,
 	tier: cfgTierAdvisor,
 });
@@ -1320,6 +1410,14 @@ export interface SessionUiTeardown {
 	rollback(): void;
 }
 
+import {
+	READ_OMITTED_CONTENT_TOOL_NAME,
+	admitRecoveryToolResult,
+	parseRecoveryEnvelope,
+	type RecoveryPageDetails,
+} from "./omitted-content";
+export { READ_OMITTED_CONTENT_TOOL_NAME, admitRecoveryToolResult, parseRecoveryEnvelope, type RecoveryPageDetails };
+
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
@@ -1438,6 +1536,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#cancelExitRecorder?: () => void;
 	#cancelFatalRecoveryHint?: () => void;
 	#exitRecorded = false;
+	#recordedExitKind: SessionExitData["kind"] | null = null;
+	#rolloutEvaluated = false;
+	#retryFallbackAppliedCount = 0;
 	/** Last observed `workspace.additionalDirectories`, diffed on change to add/remove only settings-seeded roots. */
 	#settingsWorkspaceDirectories: readonly string[] = [];
 	/** Last observed auto-QA gate; the system prompt advertises `report_issue` only while it holds. */
@@ -1533,6 +1634,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** A single model-only notebook reminder queued for the current prompt generation. */
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
 	#planModeState: PlanModeState | undefined;
+	/** Session-scoped `/consult <model>` override; undefined = follow `consult.model`. */
+	#consultModelOverride: string | undefined;
+	#reconcileModelOptimization: ((model: Model) => Promise<ResolvedModelOptimization>) | undefined;
+	#applyModelOptimizationRuntime: ((resolved: ResolvedModelOptimization) => void) | undefined;
+	#resolveInlineToolDescriptors: ((modelId: string | undefined) => boolean) | undefined;
+	#activeModelOptimization: ResolvedModelOptimization = {};
+	#modelOptimizationDirty = true;
+	#pruneToolDescriptions = false;
+	#ordinaryTaskObligations: OrdinaryTaskObligation[] = [];
+
+	consultUsage: ConsultUsage = { turn: 0, session: 0 };
 	#vibeModeState: VibeModeState | undefined;
 	#preciseModeState: PreciseModeState | undefined;
 	#goalModeState: GoalModeState | undefined;
@@ -1810,6 +1922,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Fresh tool slates for side turns that may read (`EphemeralTurnOptions.readTools`); shared with advisors. */
 	readonly #sideTools: AdvisorToolFactory | undefined;
 	readonly #sideToolContext: AgentSessionConfig["sideGetToolContext"];
+	#latencyArmSnapshot: LatencyArmSnapshotV1 | undefined;
+	/** Arms that actually engaged during this run (treatment receipts for causal rollback). */
+	#firedLatencyArms = new Set<LatencyArmId>();
+	/**
+	 * Live workspace code fingerprint for ordinary acceptance invalidation.
+	 * When set and different from a receipt's codeState, that pass is treated failed.
+	 */
+	#workspaceCodeFingerprint: string | null = null;
+	#goalContextHash: string | undefined;
+	#goalHashResetReason: GoalHashResetReason = "none";
+	#lastGoalHashShadow: GoalHashShadowV1 | undefined;
+	#dshGoalInjected: boolean | null = null;
+	#dshAdjacentIdentical: boolean | null = null;
+	#dshGetBranchError = false;
+	#dshAssignment: DshAssignmentV1 | undefined;
+	#dshExecutionIds = new Map<DshExperimentId, string>();
+	#latencyRolloutStore: LatencyRolloutCohortStore | undefined;
+	#allowHeadlessGoalContinuation = false;
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
 	#inheritance: AgentSessionConfig["inheritance"];
 	#reloadOwnedMcpServers: (() => Promise<MCPLoadResult | undefined>) | undefined;
@@ -2837,6 +2967,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Live generation tok/s for the working row; fed by this session's own streamed deltas. */
+	#codeModeState: { namespacesInfo?: unknown } = {};
+	#nestedToolScheduler = new NestedToolScheduler();
 	readonly tokenRate: TokenRateMeter;
 
 	constructor(config: AgentSessionConfig) {
@@ -2867,6 +2999,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.restrictToolNames = config.restrictToolNames === true;
 		this.allowRestrictedExtensionTools = this.restrictToolNames && config.allowRestrictedExtensionTools === true;
 		this.memoryEnabled = config.memoryEnabled ?? true;
+		this.consultUsage = config.consultUsage ?? this.consultUsage;
+		this.#latencyArmSnapshot = config.latencyArmSnapshot;
+		this.#dshAssignment = config.dshAssignment;
+		if (config.dshExecutionIds) this.#dshExecutionIds = config.dshExecutionIds;
+		this.#latencyRolloutStore = config.latencyRolloutStore;
+		this.#allowHeadlessGoalContinuation = config.allowHeadlessGoalContinuation === true;
 		this.#modelRegistry = config.modelRegistry;
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
 		this.#disableModelFallback = config.disableModelFallback === true;
@@ -3105,6 +3243,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
+			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
+			agentKind: () => this.#agentKind,
+			recentToolFailureCount: window => countRecentToolResultErrors(this.agent.state.messages, window),
+			contextUsagePercent: () => {
+				const percent = this.getContextUsage()?.percent;
+				return typeof percent === "number" && Number.isFinite(percent) ? percent : undefined;
+			},
+			isLatencyArmEnabled: arm => this.isLatencyArmEnabled(arm),
+			markLatencyArmFired: arm => this.markLatencyArmFired(arm),
 		};
 		// The launch role flags are the runtime role overrides the session starts under.
 		const launchRoles = this.settings.ownOverrideValue(cfgModelRoles);
@@ -3179,8 +3326,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			runAutoCompaction: (reason, willRetry, options) =>
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
-			withBranchTransition: operation => {
-				const result = this.#bash.withBranchTransition(operation);
+			withBranchTransition: async operation => {
+				const result = await this.#bash.withBranchTransition(operation);
 				// The cut branch may hold the live preset's entry: record it where the session now continues.
 				this.#recordModelPreset();
 				return result;
@@ -3275,21 +3422,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// outer await on `#onResponse` (provider-response.ts) tolerates a sync void return,
 		// and skipping the wrapper drops a per-event `newPromiseCapability` allocation that
 		// shows up as ~3.5% self time in streaming profiles.
-		const configuredOnResponse = config.onResponse;
-		this.#onResponse = configuredOnResponse
-			? async (response, model, signal) => {
-					this.rawSseDebugBuffer.recordResponse(response, model);
-					this.#stats.ingestProviderUsageHeaders(response, model);
-					await this.#maybeRefreshLazyLocalContext(response, model);
-					await configuredOnResponse(response, model, signal);
-				}
-			: (response, model) => {
-					this.rawSseDebugBuffer.recordResponse(response, model);
-					this.#stats.ingestProviderUsageHeaders(response, model);
-					// Returns void (no allocation) unless a one-time lazy-model
-					// refresh is actually due, preserving the sync fast path.
-					return this.#maybeRefreshLazyLocalContext(response, model);
-				};
+		const wrapOnResponse = (
+			handler: SimpleStreamOptions["onResponse"] | undefined,
+		): NonNullable<SimpleStreamOptions["onResponse"]> =>
+			handler
+				? async (response, model, signal) => {
+						this.rawSseDebugBuffer.recordResponse(response, model);
+						this.#stats.ingestProviderUsageHeaders(response, model);
+						await this.#maybeRefreshLazyLocalContext(response, model);
+						await handler(response, model, signal);
+					}
+				: (response, model) => {
+						this.rawSseDebugBuffer.recordResponse(response, model);
+						this.#stats.ingestProviderUsageHeaders(response, model);
+						// Returns void (no allocation) unless a one-time lazy-model
+						// refresh is actually due, preserving the sync fast path.
+						return this.#maybeRefreshLazyLocalContext(response, model);
+					};
+		this.#onResponse = wrapOnResponse(config.onResponse);
 		const configuredOnSseEvent = config.onSseEvent;
 		// Frames are captured masked while secrets are obfuscated: the diagnostics
 		// stay usable and only redacted text reaches the buffer or the hook.
@@ -3302,7 +3452,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.rawSseDebugBuffer.recordEvent(shown, model);
 			configuredOnSseEvent?.(shown, model);
 		};
-		this.agent.setProviderResponseInterceptor(this.#onResponse);
+		const primaryResponseInterceptor = config.primaryOnResponse
+			? wrapOnResponse(config.primaryOnResponse)
+			: this.#onResponse;
+		this.agent.setProviderResponseInterceptor(primaryResponseInterceptor);
 		this.agent.setRawSseEventInterceptor(this.#onSseEvent);
 		this.agent.setOnTurnEnd(async (messages, signal, context) => {
 			// Detached: a memory release must never hold up the loop.
@@ -3366,7 +3519,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				let turnError: unknown;
 				const inFlightEpoch = this.#beginInFlight();
 				try {
-					await this.agent.prompt(messages.length === 1 ? first : messages);
+					await this.#promptAgent(messages.length === 1 ? first : messages);
 				} catch (error) {
 					turnError = error;
 					throw error;
@@ -3480,6 +3633,60 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return thunks;
 		});
+		this.#pruneToolDescriptions = config.pruneToolDescriptions === true;
+		this.#reconcileModelOptimization = config.reconcileModelOptimization;
+		this.#applyModelOptimizationRuntime = config.applyModelOptimization;
+		this.#resolveInlineToolDescriptors = config.resolveInlineToolDescriptors;
+		if (config.pruneToolDescriptions !== undefined) {
+			this.agent.setPruneToolDescriptions(() => this.#pruneToolDescriptions);
+		} else {
+			this.#refreshInlineToolDescriptors();
+		}
+		this.agent.admitToolResult = (admission, _signal) => {
+			if (admission.toolCall.name !== READ_OMITTED_CONTENT_TOOL_NAME) return undefined;
+			if (!this.isRecoveryToolAuthorized()) {
+				return {
+					content: [{ type: "text", text: "read_omitted_content: not authorized in the current tool set" }],
+					details: {},
+					isError: true,
+				};
+			}
+			if (admission.isError) return undefined;
+			const model = this.agent.state.model;
+			const contextWindow = model?.contextWindow ?? 0;
+			if (!model || contextWindow <= 0) return ADMIT_TOOL_RESULT_TERMINAL;
+			const tokenizer = this.agent.tokenizer;
+			const compactionSettings = effectiveCompactionSettings(this.settings, contextWindow);
+			const fitBudget = Math.max(0, contextWindow - resolveBudgetReserveTokens(contextWindow, compactionSettings));
+			const anchoredContextTokens = this.getContextUsage({ contextWindow })?.tokens ?? 0;
+			const countContent = (content: readonly (TextContent | ImageContent)[]) => {
+				const message: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: admission.toolCall.id,
+					toolName: admission.toolCall.name,
+					content: content as ToolResultMessage["content"],
+					isError: false,
+					timestamp: 0,
+				};
+				return {
+					tokens: tokenizer.countMessage(message),
+					images: content.reduce((n, part) => n + (part.type === "image" ? 1 : 0), 0),
+				};
+			};
+			let pendingTokens = 0;
+			let pendingImages = 0;
+			for (const pending of admission.pendingBatch) {
+				pendingTokens += tokenizer.countMessage(pending);
+				pendingImages += Array.isArray(pending.content)
+					? pending.content.reduce((n, part) => n + (part.type === "image" ? 1 : 0), 0)
+					: 0;
+			}
+			const imageBudget = sendsImageInputOnWire(model) ? providerImageBudget(model) : 0;
+			return admitRecoveryToolResult(admission.result, countContent, {
+				remainingTokens: Math.max(0, fitBudget - anchoredContextTokens - pendingTokens),
+				remainingImages: Math.max(0, imageBudget - pendingImages),
+			});
+		};
 		this.getToolCommandEntries = config.getToolCommandEntries ?? (() => []);
 		const sessionToolsHost: SessionToolsHost = {
 			agent: this.agent,
@@ -3514,6 +3721,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			evalPreludes: () => this.getEvalPreludes(),
 			sessionAgents: () => this.getSessionAgents(),
 			waitForUser: dialog => this.waitForUser(dialog),
+			getConsultModelOverride: () => this.#consultModelOverride,
+			setConsultModelOverride: pattern => {
+				this.#consultModelOverride = pattern;
+			},
+			setCodeModeNamespacesInfo: info => {
+				if (info === undefined) delete this.#codeModeState.namespacesInfo;
+				else this.#codeModeState.namespacesInfo = info;
+			},
 		};
 		this.#tools = new SessionTools(sessionToolsHost, {
 			autoApprove: config.autoApprove,
@@ -3521,6 +3736,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			createVibeTools: config.createVibeTools,
 			createThinkTool: config.createThinkTool,
 			createVideoReadTool: config.createVideoReadTool,
+			createSessionSearchTool: config.createSessionSearchTool,
+			createConsultTool: config.createConsultTool,
 			builtInToolNames: config.builtInToolNames,
 			hasNativeTool: config.hasNativeTool,
 			mcpManagerToolNames: config.mcpManagerToolNames,
@@ -3757,7 +3974,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		});
 		this.#cancelExitRecorder = postmortem.register(`agent-session:${this.sessionManager.getSessionId()}`, reason => {
-			this.#recordSessionExit(reason);
+			const exitKind = this.#recordSessionExit(reason);
+			this.#evaluateLatencyRolloutAtSessionEnd(exitKind);
 		});
 		this.#cancelFatalRecoveryHint = postmortem.registerFatalRecoveryHint(() => {
 			const sessionId = this.sessionManager.getSessionId();
@@ -3775,6 +3993,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
+			getActiveModel: () => this.model,
 			yieldQueue: this.yieldQueue,
 			obfuscator: () => this.#obfuscator,
 			imageDescriptions: config.imageDescriptions,
@@ -3976,6 +4195,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			},
 			shakeAnchorSnapshot: (assistant, tokensRemoved) => this.#stats.shakeAnchorSnapshot(assistant, tokensRemoved),
+			refreshLiveGoalModeContext: liveMessages => this.refreshLiveGoalModeContext(liveMessages),
+			recordAnchoredHistoryRewrite: tokensRemoved => this.#stats.recordAnchoredHistoryRewrite(tokensRemoved),
 			getContextBreakdown: options => this.getContextBreakdown(options),
 			getServerManagedOccupancy: (model, messages) => this.#stats.getServerManagedOccupancy(model, messages),
 			getContextUsage: options => this.getContextUsage(options),
@@ -4056,7 +4277,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
-		cfgModelRoles.listen(this, () => this.#advisors.reconcileModelRoles());
+		cfgModelRoles.listen(this, () => {
+			this.#advisors.reconcileModelRoles();
+			void this.#tools.reconcileConsultTool().catch(error => {
+				logger.warn("consult reconcile after model role change failed", { error: String(error) });
+			});
+		});
+		const reconcileConsult = () => {
+			void this.#tools.reconcileConsultTool().catch(error => {
+				logger.warn("consult reconcile after setting change failed", { error: String(error) });
+			});
+		};
+		cfgConsultEnabled.listen(this, reconcileConsult);
+		cfgConsultAllowSameModel.listen(this, reconcileConsult);
+		cfgConsultModel.listen(this, reconcileConsult);
 		// A role or thinking edit `/settings` or `cfg://` made to this session's preset: record it for a resume.
 		this.addDisposer(this.settings.onSessionModelPresetEdit(() => this.#recordModelPreset()));
 		// Re-derive the active model's effective context window when the
@@ -4256,10 +4490,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		cfgTierAnthropic.listen(this, tier => this.setServiceTierFamily("anthropic", serviceTierSettingToTier(tier)));
 		cfgTierGoogle.listen(this, tier => this.setServiceTierFamily("google", serviceTierSettingToTier(tier)));
 		cfgTierDevin.listen(this, tier => this.setServiceTierFamily("devin", serviceTierSettingToTier(tier)));
+		cfgTierXai.listen(this, tier => this.setServiceTierFamily("xai", serviceTierSettingToTier(tier)));
 		cfgAdvisorRuntimeInputs.listen(this, (next, previous) => {
 			// A budget/tier edit rebuilds a running advisor (both are part of its
 			// runtime signature) without overriding a session-only `/advisor` toggle.
 			if (next.enabled !== previous.enabled) this.setAdvisorEnabled(next.enabled);
+			else if (next.allowSameModel !== previous.allowSameModel) this.#advisors.onPrimaryModelChanged();
 			else if (this.isAdvisorEnabled()) this.setAdvisorEnabled(true);
 		});
 		cfgExternalThinking.listen(this, async () => {
@@ -5486,21 +5722,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.sessionManager.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, data);
 	}
 
-	#recordSessionExit(reason: postmortem.Reason | "dispose"): void {
-		if (this.#exitRecorded) return;
+	#recordSessionExit(reason: postmortem.Reason | "dispose"): SessionExitData["kind"] | null {
+		if (this.#exitRecorded) return this.#recordedExitKind;
 		this.#exitRecorded = true;
 		const pendingToolCalls = collectPendingToolCalls(this.sessionManager.getBranch());
 		if (
 			pendingToolCalls.length === 0 &&
 			!this.sessionManager.getEntries().some(entry => entry.type === "message" && entry.message.role === "assistant")
 		) {
-			return;
+			return null;
 		}
 		// Another live process owns the session, so this process wrote nothing to
 		// it (its first write would have moved it to a sibling it owns). Writing
 		// the marker would fork the conversation into an "open-elsewhere" copy
 		// just to say a reader exited, and any pending tool calls are the owner's.
-		if (this.sessionManager.isOwnedElsewhere()) return;
+		if (this.sessionManager.isOwnedElsewhere()) return null;
 		const kind: SessionExitData["kind"] =
 			reason === "dispose" || reason === postmortem.Reason.MANUAL
 				? "normal"
@@ -5536,6 +5772,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
+		this.#recordedExitKind = kind;
+		return kind;
 	}
 
 	#queuedExtensionEvents: AgentSessionEvent[] = [];
@@ -5567,6 +5805,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #emitSessionEvent(event: AgentSessionEvent, options: { detachExtensions?: boolean } = {}): Promise<void> {
+		if (event.type === "retry_fallback_applied") {
+			this.#retryFallbackAppliedCount += 1;
+		}
 		if (event.type === "tool_execution_update") {
 			// Returned background calls have no later tool result to persist their
 			// terminal frame. Keep the latest update for future focus rebuilds;
@@ -6337,6 +6578,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#inFlightFold = undefined;
 		}
 		if (event.type === "turn_start") {
+			resetConsultTurn(this);
 			this.#advisors.onPrimaryTurnStart();
 			this.#goalRuntime.onTurnStart(`turn-${++this.#goalTurnCounter}`, this.#goalUsage());
 		}
@@ -9163,7 +9405,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#cacheWarmer.onRefreshEnd = undefined;
 			this.#cacheWarmer.cancel();
 		}
-		this.#recordSessionExit(options.reason ?? "dispose");
+		const exitKind = this.#recordSessionExit(options.reason ?? "dispose");
+		this.#evaluateLatencyRolloutAtSessionEnd(exitKind);
 		this.#cancelExitRecorder?.();
 		this.#cancelExitRecorder = undefined;
 		this.#cancelFatalRecoveryHint?.();
@@ -9948,6 +10191,61 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.advertisedEvalToolNames;
 	}
 
+	/** Tools left directly model-visible by Code Mode / PTC; undefined when inactive. */
+	getCodeModeDirectToolNames(): readonly string[] | undefined {
+		return this.#tools.getCodeModeDirectToolNames();
+	}
+
+	getNestedToolScheduler(): NestedToolScheduler {
+		return this.#nestedToolScheduler;
+	}
+
+	emitNestedToolExecution(event: NestedToolExecutionEvent): Promise<void> {
+		return this.#emitSessionEvent(event);
+	}
+
+	/**
+	 * True only when `read_omitted_content` is currently authorized in the live
+	 * tool set the next provider call would see.
+	 */
+	isRecoveryToolAuthorized(): boolean {
+		return this.agent.state.tools.some(tool => tool.name === READ_OMITTED_CONTENT_TOOL_NAME);
+	}
+
+	/**
+	 * Current branch entries for `read_omitted_content`, or `undefined` when
+	 * the session cannot serve recall right now.
+	 */
+	currentRecoveryEntries(): readonly SessionEntry[] | undefined {
+		if (this.isDisposed) return undefined;
+		return this.sessionManager.getBranch();
+	}
+
+	/**
+	 * Conservative pre-emission fit check for a recovery page.
+	 */
+	fitsRecoveryResult(content: readonly (TextContent | ImageContent)[]): boolean {
+		const model = this.agent.state.model;
+		const contextWindow = model?.contextWindow ?? 0;
+		if (!model || contextWindow <= 0) return false;
+		const tokenizer = this.agent.tokenizer;
+		const compactionSettings = effectiveCompactionSettings(this.settings, contextWindow);
+		const fitBudget = Math.max(0, contextWindow - resolveBudgetReserveTokens(contextWindow, compactionSettings));
+		const candidateMessage: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "",
+			toolName: READ_OMITTED_CONTENT_TOOL_NAME,
+			content: content as ToolResultMessage["content"],
+			isError: false,
+			timestamp: 0,
+		};
+		const anchoredContextTokens = this.getContextUsage({ contextWindow })?.tokens ?? 0;
+		if (anchoredContextTokens + tokenizer.countMessage(candidateMessage) > fitBudget) return false;
+		const imageCount = content.reduce((n, part) => n + (part.type === "image" ? 1 : 0), 0);
+		if (imageCount > 0 && (!sendsImageInputOnWire(model) || providerImageBudget(model) <= 0)) return false;
+		return true;
+	}
+
 	/** Whether a registry entry came from a built-in factory. */
 	hasBuiltInTool(name: string): boolean {
 		return this.#tools.hasBuiltInTool(name);
@@ -9967,6 +10265,574 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Seeds the startup head's signature after SDK session closures finish binding. */
 	seedHeadSignature(): void {
 		this.#tools.seedHeadSignature();
+	}
+
+	get activeModelOptimizationProfileId(): string | undefined {
+		return this.#activeModelOptimization.profile?.id;
+	}
+
+	get modelOptimizationContextStrategy(): SessionContextStrategy | undefined {
+		return this.#activeModelOptimization.contextStrategy;
+	}
+
+	get inlineToolDescriptors(): boolean {
+		return this.#pruneToolDescriptions;
+	}
+
+	get descriptorPlacement(): DescriptorPlacementDecision {
+		return this.#pruneToolDescriptions ? "system_inline" : "provider_schema";
+	}
+
+	setInlineToolDescriptors(enabled: boolean): void {
+		this.#pruneToolDescriptions = enabled;
+		this.agent.setPruneToolDescriptions(() => this.#pruneToolDescriptions);
+	}
+
+	#refreshInlineToolDescriptors(): void {
+		if (this.#resolveInlineToolDescriptors) {
+			this.setInlineToolDescriptors(this.#resolveInlineToolDescriptors(this.model?.id));
+		} else {
+			this.agent.setPruneToolDescriptions(() => this.#pruneToolDescriptions);
+		}
+	}
+
+	async ensureModelOptimization(): Promise<void> {
+		this.#modelOptimizationDirty = true;
+		await this.#ensureModelOptimizationReconciled();
+	}
+
+	async #ensureModelOptimizationReconciled(): Promise<void> {
+		if (!this.#reconcileModelOptimization) {
+			this.#modelOptimizationDirty = false;
+			return;
+		}
+		if (!this.#modelOptimizationDirty) return;
+		this.#modelOptimizationDirty = false;
+		try {
+			await this.#applyModelOptimization(this.model ? await this.#reconcileModelOptimization(this.model) : {});
+		} catch (error) {
+			logger.warn("Model optimization reconcile failed; clearing optimization", {
+				provider: this.model?.provider,
+				model: this.model?.id,
+				error: String(error),
+			});
+			await this.#applyModelOptimization({});
+		}
+	}
+
+	async #applyModelOptimization(resolved: ResolvedModelOptimization): Promise<void> {
+		const previousFingerprint = this.#activeModelOptimization.promptBlockFingerprint;
+		const contextBudgetArmEnabled =
+			this.isLatencyArmEnabled("context_optimization") && this.isLatencyArmEnabled("context_budget_tuning");
+		const applied = applyContextBudgetCandidate(resolved, contextBudgetArmEnabled);
+		if (contextBudgetArmEnabled) this.markLatencyArmFired("context_budget_tuning");
+		this.#activeModelOptimization = applied;
+		this.#applyModelOptimizationRuntime?.(applied);
+		this.agent.setToolScheduling(applied.toolScheduling);
+		if (previousFingerprint !== applied.promptBlockFingerprint) {
+			this.#clearInheritedProviderPromptCacheKey();
+			await this.proposeHeadRefresh();
+		}
+	}
+
+	async #promptAgent(messages: AgentMessage | AgentMessage[], options?: { toolChoice?: ToolChoice }): Promise<void> {
+		await this.ensureModelOptimization();
+		await this.agent.prompt(messages, options);
+	}
+
+	registerOrdinaryTaskObligation(obligation: OrdinaryTaskObligation): void {
+		this.#ordinaryTaskObligations = [
+			...this.#ordinaryTaskObligations.filter(item => item.id !== obligation.id),
+			{ ...obligation, source: "extension" },
+		];
+	}
+
+	clearOrdinaryTaskObligation(id: string): void {
+		this.#ordinaryTaskObligations = this.#ordinaryTaskObligations.filter(item => item.id !== id);
+	}
+
+	/**
+	 * Reapplies the PTC/Code Mode partition after a setting or model change.
+	 */
+	reconcileCodeMode(): Promise<void> {
+		return this.#tools.reconcileCodeMode();
+	}
+
+	/** Current Code Mode `tool_namespaces_info` snapshot, or `undefined` when inactive. */
+	get codeModeNamespacesInfo(): unknown {
+		return this.#codeModeState.namespacesInfo;
+	}
+
+	setSessionSearchToolEnabled(enabled: boolean): Promise<boolean> {
+		return this.#tools.setSessionSearchToolEnabled(enabled);
+	}
+
+	setConsultToolEnabled(enabled: boolean): Promise<boolean> {
+		return this.#tools.setConsultToolEnabled(enabled);
+	}
+
+	setConsultModelOverride(pattern: string | undefined): Promise<boolean> {
+		return this.#tools.setConsultModelOverride(pattern);
+	}
+
+	getConsultModelOverride(): string | undefined {
+		return this.#consultModelOverride;
+	}
+
+	applyConsultEnabledChange(): Promise<boolean> {
+		return this.#tools.reconcileConsultTool();
+	}
+
+	async consultState(): Promise<{
+		enabled: boolean;
+		active: boolean;
+		model?: string;
+		error?: string;
+		sameModel?: boolean;
+		credentials: boolean;
+		turn: number;
+		session: number;
+		last?: ConsultDetails;
+		override?: string;
+	}> {
+		const enabled = cfgConsultEnabled.get(this.settings) === true;
+		const active = this.getEnabledToolNames().includes("consult");
+		const usage = {
+			turn: this.consultUsage.turn,
+			session: this.consultUsage.session,
+			last: this.consultUsage.last,
+			override: this.#consultModelOverride,
+		};
+		try {
+			const resolved = await resolveConsultSelection({
+				settings: this.settings,
+				modelRegistry: this.#modelRegistry,
+				getConsultModelOverride: () => this.#consultModelOverride,
+				getActiveModel: () => this.model,
+				getSessionId: () => this.sessionId,
+			});
+			return {
+				enabled,
+				active,
+				model: resolved.model ? formatModelString(resolved.model) : undefined,
+				error: resolved.ok ? undefined : resolved.error,
+				sameModel: resolved.sameModel,
+				credentials: resolved.ok || resolved.error === "same_model",
+				...usage,
+			};
+		} catch (error) {
+			logger.warn("consult state resolution failed", { error: String(error) });
+			return {
+				enabled,
+				active,
+				error: "provider_error",
+				credentials: false,
+				...usage,
+			};
+		}
+	}
+
+	#ensureLatencyArmSnapshot(): LatencyArmSnapshotV1 {
+		if (this.#latencyArmSnapshot) return this.#latencyArmSnapshot;
+		const live = resolveLatencyArmsFromSettings(path => lookup(path)?.get(this.settings) ?? false);
+		const arms = this.#dshAssignment ? applyAssignedDshArms(live, this.#dshAssignment) : live;
+		for (const arm of DSH_ARM_IDS) {
+			if (live[arm] === false) arms[arm] = false;
+		}
+		const dimensions = (this.#dshAssignment?.dimensions ?? []).map(slice => {
+			const treatment = slice.childArms.every(arm => arms[arm] === true);
+			return {
+				...slice,
+				treatment,
+				stopApplied: slice.stopApplied || (slice.assignedTreatment && !treatment),
+			};
+		});
+		const combination = dimensions.length > 0 ? {} : deriveLatencyCombination(arms);
+		this.#latencyArmSnapshot = freezeLatencyArmSnapshot({
+			arms,
+			...combination,
+			dimensions: dimensions.length > 0 ? dimensions : null,
+			backgroundArmId: backgroundArmIdFromArms(arms),
+			codeRevision: (() => {
+				const cwd = this.sessionManager.getCwd();
+				if (typeof cwd !== "string" || cwd.length === 0) return undefined;
+				try {
+					return vcs.requireGit(cwd).headSync()?.commit ?? undefined;
+				} catch {
+					return undefined;
+				}
+			})(),
+			configHash: this.#dshAssignment?.fingerprint ?? sha256Hex(JSON.stringify(arms)),
+		});
+		return this.#latencyArmSnapshot;
+	}
+
+	/** Session-frozen latency arm lookup for tools/workflow owners. */
+	isLatencyArmEnabled(arm: keyof LatencyArmSnapshotV1["arms"]): boolean {
+		return this.#ensureLatencyArmSnapshot().arms[arm] === true;
+	}
+
+	getLatencyArmSnapshot(): LatencyArmSnapshotV1 {
+		return this.#ensureLatencyArmSnapshot();
+	}
+
+	/** Record that a latency arm actually engaged; only fired arms are causally rollbackable. */
+	markLatencyArmFired(arm: LatencyArmId): void {
+		this.#firedLatencyArms.add(arm);
+	}
+
+	recordDshGetBranchError(): void {
+		this.#dshGetBranchError = true;
+	}
+
+	/** Arms that actually engaged during this run (treatment receipts). */
+	getFiredLatencyArms(): LatencyArmId[] {
+		return [...this.#firedLatencyArms];
+	}
+
+	tryRecordTrustedParentFinalVerification(input: {
+		status: ParentFinalVerificationStatus;
+		authority: AcceptanceAuthority;
+		acceptanceItems: readonly string[];
+		source?: ParentFinalVerificationSource;
+		verifiedAtMs?: number;
+		attempt?: Partial<TaskAttemptIdentity> | null;
+		codeState?: ParentFinalVerificationDetails["codeState"];
+		evidenceRefs?: readonly string[];
+		eventId?: string;
+		buildIdentity?: RuntimeBuildIdentityV1 | null;
+		/** When true, also persist the full build identity custom entry once. */
+		persistBuildIdentity?: boolean;
+	}):
+		| { recorded: true; entryId: string; details: ParentFinalVerificationDetails }
+		| { recorded: false; reason: string } {
+		const gate = canRecordTrustedParentFinal({
+			acceptanceItems: input.acceptanceItems,
+			authority: input.authority,
+			status: input.status,
+		});
+		if (!gate.ok) return { recorded: false, reason: gate.reason };
+
+		const acceptanceContract = buildAcceptanceContractRef(input.acceptanceItems);
+		if (!acceptanceContract) return { recorded: false, reason: "missing_acceptance_criteria" };
+
+		const sessionId = this.sessionManager.getSessionId();
+		const branch = this.sessionManager.getBranch();
+		const rootUserEntryId = input.attempt?.episode?.rootUserEntryId ?? resolveEpisodeRootFromBranch(branch);
+		if (!rootUserEntryId) {
+			return { recorded: false, reason: "missing_root_user_entry" };
+		}
+
+		if (
+			input.status === "passed" &&
+			(input.authority === "user_explicit" || input.authority === "extension") &&
+			!input.codeState?.fingerprint?.trim()
+		) {
+			return { recorded: false, reason: "missing_code_state" };
+		}
+
+		const attemptId = resolveAttemptId(input.attempt?.attemptId, input.eventId);
+		const attempt: TaskAttemptIdentity = {
+			episode: {
+				sessionId: input.attempt?.episode?.sessionId ?? sessionId,
+				rootUserEntryId,
+			},
+			attemptId,
+			workflowId: input.attempt?.workflowId ?? null,
+			branchLeafId: input.attempt?.branchLeafId ?? this.sessionManager.getLeafId(),
+			taskToolCallId: input.attempt?.taskToolCallId ?? null,
+			jobId: input.attempt?.jobId ?? null,
+			agentId: input.attempt?.agentId ?? null,
+		};
+
+		const verifiedAtMs = input.verifiedAtMs ?? Date.now();
+		const source: ParentFinalVerificationSource =
+			input.source ??
+			(input.authority === "workflow"
+				? "workflow"
+				: input.authority === "fixture"
+					? "fixture"
+					: input.authority === "extension" || input.authority === "user_explicit"
+						? "extension"
+						: "extension");
+
+		let buildIdentityRef: string | undefined;
+		if (input.buildIdentity) {
+			buildIdentityRef = runtimeBuildIdentityRef(input.buildIdentity);
+			if (input.persistBuildIdentity === true) {
+				this.sessionManager.appendCustomEntry(RUNTIME_BUILD_IDENTITY_CUSTOM_TYPE, input.buildIdentity);
+			}
+		}
+
+		const details = buildParentFinalVerificationDetails(input.status, source, verifiedAtMs, {
+			eventId: input.eventId,
+			attempt,
+			acceptanceContract,
+			codeState: input.codeState,
+			authority: input.authority,
+			buildIdentityRef,
+			evidenceRefs: input.evidenceRefs,
+		});
+		const entryId = this.sessionManager.appendCustomEntry(PARENT_FINAL_VERIFICATION_MESSAGE_TYPE, details);
+		if (input.codeState?.fingerprint?.trim()) {
+			this.#workspaceCodeFingerprint = input.codeState.fingerprint.trim();
+		}
+		return { recorded: true, entryId, details };
+	}
+
+	#effectiveParentFinalStatus(parsed: ParentFinalVerificationDetails): ParentFinalVerificationStatus {
+		if (parsed.status !== "passed") return parsed.status;
+		const ordinary =
+			parsed.authority === "user_explicit" ||
+			parsed.authority === "extension" ||
+			(parsed.authority === undefined && parsed.source === "extension");
+		if (!ordinary) return parsed.status;
+		const fingerprint = parsed.codeState?.fingerprint?.trim() ?? "";
+		if (!fingerprint) return "failed";
+		if (this.#workspaceCodeFingerprint && this.#workspaceCodeFingerprint !== fingerprint) {
+			return "failed";
+		}
+		return parsed.status;
+	}
+
+	/**
+	 * Update the live workspace fingerprint used to invalidate ordinary accepts
+	 * when code/task state drifts after a receipt was recorded.
+	 */
+	setWorkspaceCodeFingerprint(fingerprint: string | null | undefined): void {
+		const trimmed = typeof fingerprint === "string" ? fingerprint.trim() : "";
+		this.#workspaceCodeFingerprint = trimmed || null;
+	}
+
+	/**
+	 * Latest parent-final receipt on the active branch.
+	 * Abandoned-branch receipts remain in getEntries() and must not set the
+	 * ordinary cohort verifier.
+	 */
+	#latestParentFinalVerificationFromEntries(): ParentFinalVerificationObservation | null {
+		let latest: ParentFinalVerificationObservation | null = null;
+		for (const entry of this.sessionManager.getBranch()) {
+			const details =
+				entry.type === "custom" && entry.customType === PARENT_FINAL_VERIFICATION_MESSAGE_TYPE
+					? entry.data
+					: entry.type === "custom_message" && entry.customType === PARENT_FINAL_VERIFICATION_MESSAGE_TYPE
+						? entry.details
+						: undefined;
+			if (details === undefined) continue;
+			const parsed = parseParentFinalVerificationDetails(details);
+			if (!parsed) continue;
+			const ts = parsed.verifiedAtMs ?? Date.parse(entry.timestamp);
+			latest = {
+				status: this.#effectiveParentFinalStatus(parsed),
+				source: parsed.source,
+				ts: Number.isFinite(ts) ? ts : null,
+			};
+		}
+		return latest;
+	}
+
+	#ordinarySessionObservationJoin(endedAt: string): OrdinarySessionObservationJoinV1 {
+		const toolCalls: Array<{ name: string; arguments?: Record<string, unknown> }> = [];
+		for (const message of this.agent.state.messages) {
+			if (message.role !== "assistant") continue;
+			for (const content of message.content) {
+				if (content.type !== "toolCall") continue;
+				toolCalls.push({ name: content.name, arguments: content.arguments });
+			}
+		}
+		const verifier = ordinaryVerifierFromParentFinal(this.#latestParentFinalVerificationFromEntries());
+		return buildOrdinarySessionObservationJoin({
+			provider: this.model?.provider,
+			model: this.model?.id,
+			profileId: this.#activeModelOptimization.profile?.id,
+			armFingerprint: this.#latencyArmSnapshot?.fingerprint ?? null,
+			startedAt: this.sessionManager.getHeader()?.timestamp,
+			endedAt,
+			toolCallCount: this.getSessionStats().toolCalls,
+			toolCalls,
+			fallbackCount: this.#retryFallbackAppliedCount,
+			verifierSource: verifier.source,
+			verifierStatus: verifier.status,
+		});
+	}
+
+	/**
+	 * One session-end evaluation for the ordinary parent-final cohort.
+	 * The receipt is the latest parent-final verification on the active branch
+	 * only. A missing snapshot is a no-op, not an invented status.
+	 * Bookkeeping must not fail session teardown.
+	 */
+	#evaluateLatencyRolloutAtSessionEnd(exitKind: SessionExitData["kind"] | null): void {
+		try {
+			const snapshot = this.#latencyArmSnapshot;
+			if (!snapshot) return;
+			const store = this.#latencyRolloutStore;
+			if (!store) return;
+			if (this.sessionManager.isOwnedElsewhere()) return;
+			if (exitKind === null) return;
+			if (this.#rolloutEvaluated) return;
+			this.#rolloutEvaluated = true;
+			const sessionId = this.sessionManager.getSessionId();
+			const completed = exitKind === "normal";
+			const endedAt = new Date().toISOString();
+			const firedArms = this.getFiredLatencyArms();
+			const ordinaryJoin = this.#ordinarySessionObservationJoin(endedAt);
+			const ordinaryCore = resolveOrdinaryLatencyObservationFields({
+				workMetrics: ordinaryJoin.workMetrics,
+				costUsd: this.sessionManager.getUsageStatistics().cost,
+			});
+			const slices = snapshot.dimensions?.filter(slice => slice.role !== "excluded") ?? [];
+			if (slices.length > 0) {
+				for (const slice of slices) {
+					const experimentId = DSH_DIMENSION_EXPERIMENT[slice.id];
+					const executionId = this.#dshExecutionIds.get(experimentId);
+					if (!executionId) continue;
+					const eventId = metricsEventId(sessionId, experimentId);
+					const observationOk = store.appendObservation({
+						schemaVersion: 1,
+						kind: "latency_rollout_observation",
+						key: slice.cohortKey ?? deriveLatencyCohortKey(snapshot),
+						status: exitKind,
+						completed,
+						...ordinaryCore,
+						firedArms,
+						endedAt,
+						event_id: eventId,
+						phase: "metrics",
+						snapshotFingerprint: snapshot.fingerprint,
+						sessionId,
+						experimentId,
+						dimensionId: slice.id,
+						assignmentRestored: this.#dshAssignment !== undefined,
+						bgFingerprint: snapshot.backgroundArmId?.replace(/^bg:/, "") ?? null,
+						sampleUnit: "session",
+						stopApplied: slice.stopApplied,
+						dshGetBranchError: this.#dshGetBranchError,
+						dshGoalInjected: this.#dshGoalInjected,
+						dshAdjacentIdentical: this.#dshAdjacentIdentical,
+						dshHeadlessCount: this.#goalModeState?.goal.headlessContinuationCount ?? null,
+						...ordinaryJoin,
+					});
+					if (!observationOk) {
+						store.markControlPlaneDegraded();
+						continue;
+					}
+					const commitOk = store.appendRunIntent({
+						kind: "dsh-run-intent",
+						event_id: intentEventId(sessionId, experimentId, executionId),
+						sessionId,
+						experimentId,
+						executionId,
+						state: "committed",
+						startedAt: endedAt,
+						committedAt: endedAt,
+						metricsEventId: eventId,
+						expiresAt: new Date(Date.parse(endedAt) + 30 * 24 * 60 * 60 * 1000).toISOString(),
+					});
+					if (!commitOk) store.markControlPlaneDegraded();
+				}
+				if (store.controlPlaneDegraded) return;
+			}
+			if (slices.length === 0) {
+				const observationOk = store.appendObservation({
+					schemaVersion: 1,
+					kind: "latency_rollout_observation",
+					key: deriveLatencyCohortKey(snapshot),
+					status: exitKind,
+					completed,
+					...ordinaryCore,
+					firedArms,
+					endedAt,
+					phase: "metrics",
+					snapshotFingerprint: snapshot.fingerprint,
+					sessionId,
+					sampleUnit: "session",
+					...ordinaryJoin,
+				});
+				if (!observationOk) {
+					store.markControlPlaneDegraded();
+					return;
+				}
+			}
+			const active = LATENCY_ARM_IDS.filter(id => snapshot.arms[id] === true);
+			if (active.length === 0 && slices.length === 0) return;
+			const observed = {
+				completion: completed,
+				repairCycles: ordinaryCore.repairCycles,
+				treatmentAttributedP0P1Escapes: ordinaryCore.p0p1Escapes,
+				costUsd: ordinaryCore.costUsd,
+				stageTimeMs: ordinaryCore.stageTimeMs,
+				spawnedAgents: ordinaryCore.spawnedAgents,
+			};
+			const persistStop = (decision: LatencyRolloutDecisionV1): void => {
+				if (!decision.decision.stop) return;
+				const persisted = store.appendDecision(decision);
+				if (persisted.persisted && typeof this.settings.override === "function") {
+					for (const arm of decision.disabledArms) {
+						this.settings.override(LATENCY_ARM_SETTINGS[arm], false);
+					}
+					this.#clearLatencyArmSnapshot();
+				}
+			};
+			if (slices.length > 0) {
+				const dimMetrics = summarizeDshDimensionMetrics(replayObservations(store.readAll()), Date.parse(endedAt));
+				for (const slice of slices) {
+					const metrics = dimMetrics.get(slice.id);
+					persistStop(
+						buildLatencyRolloutDecision({
+							workflowId: sessionId,
+							status: exitKind,
+							snapshot,
+							observed,
+							firedArms,
+							targetDimensionId: slice.id,
+							dsh: metrics
+								? {
+										a1GetBranchErrorRate: metrics.a1GetBranchErrorRate,
+										a23ZeroInjectionRate: metrics.a23ZeroInjectionRate,
+										a4CapViolations: metrics.a4CapViolations,
+										nonInferiorityDropPp: metrics.nonInferiorityDropPp,
+										minSampleMet: metrics.minSampleMet,
+									}
+								: undefined,
+						}),
+					);
+				}
+				return;
+			}
+			const key = deriveLatencyCohortKey(snapshot);
+			const allObservations = store.readAll();
+			const treatment = summarizeLatencyCohort(allObservations.filter(o => o.key === key));
+			const baseline =
+				key === LATENCY_BASELINE_COHORT_KEY
+					? undefined
+					: summarizeLatencyCohort(allObservations.filter(o => o.key === LATENCY_BASELINE_COHORT_KEY));
+			const cohort = treatment && baseline ? computeLatencyCohortMetrics(treatment, baseline) : undefined;
+			persistStop(
+				buildLatencyRolloutDecision({
+					workflowId: sessionId,
+					status: exitKind,
+					snapshot,
+					observed,
+					firedArms,
+					cohort,
+				}),
+			);
+		} catch (error) {
+			logger.warn("Latency rollout bookkeeping failed during session teardown", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	/** Drop the frozen snapshot so later lookups re-read live settings (rollback invalidation). */
+	invalidateLatencyArmSnapshot(): void {
+		this.#clearLatencyArmSnapshot();
+		void this.setSessionSearchToolEnabled(this.#ensureLatencyArmSnapshot().arms.dsh_session_search === true);
+	}
+
+	#clearLatencyArmSnapshot(): void {
+		this.#latencyArmSnapshot = undefined;
 	}
 
 	/** Updates source provenance when a live registry entry is replaced or restored. */
@@ -10344,9 +11210,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get compactionSpeculation(): "idle" | "running" | "armed" {
 		return this.#maintenance.speculationState;
 	}
-	/** Omit the current branch's images from model requests without removing them from the transcript. */
+	/**
+	 * Omit the current branch's images from model requests without removing them from the transcript.
+	 * Queues on the session mutation owner so the first live mutation defers
+	 * behind any pending publish/repair; the maintenance implementation's own
+	 * owner acquisition is reentrant inside this wrapper.
+	 */
 	dropImages(): Promise<{ removed: number; tokensFreed: number }> {
-		return this.#maintenance.dropImages();
+		return this.sessionManager.runExclusive(() => this.#maintenance.dropImages());
 	}
 
 	/** Reduce the model context on the current branch while keeping the original messages visible. */
@@ -10604,8 +11475,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							entry.content === tail.content,
 					)
 			: undefined;
-		if (persisted) this.sessionManager.branch(persisted.id);
-		else this.#appendEvalStateContextEntry(tail);
+		if (persisted) {
+			void this.sessionManager.branch(persisted.id).catch(error => {
+				logger.warn("Failed to branch to persisted eval state context", {
+					entryId: persisted.id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+		} else {
+			this.#appendEvalStateContextEntry(tail);
+		}
 	}
 
 	#appendEvalStateContextEntry(message: CustomMessage): void {
@@ -10973,6 +11852,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Drop mutable tool decisions and directives owned by the previous logical session. */
 	#clearSessionScopedToolState(options?: { readonly sameSession?: boolean }): void {
+		this.#retryFallbackAppliedCount = 0;
+		resetConsultSession(this);
 		this.agent.clearDeferredToolDirectives();
 		this.#toolChoiceQueue.clear();
 		this.#tools.clearAcpPermissionDecisions();
@@ -11219,17 +12100,78 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	#buildGoalModeMessage(): CustomMessage | null {
-		const content = this.#goalRuntime.buildActivePrompt();
-		if (!content) return null;
+	/**
+	 * After mid-run compaction, the next provider request must carry the current
+	 * structured goal. A kept goal message from an earlier objective is dropped
+	 * so that permission is not sent again as current state.
+	 */
+	async refreshLiveGoalModeContext(liveMessages?: AgentMessage[]): Promise<void> {
+		const state = this.#goalModeState;
+		if (!(state?.enabled === true && state.goal.status === "active")) return;
+		const current = this.#renderGoalModeContent();
+		if (!current) return;
+		this.#dropSupersededGoalContext(this.agent.state.messages, current);
+		if (liveMessages && liveMessages !== this.agent.state.messages) {
+			this.#dropSupersededGoalContext(liveMessages, current);
+		}
+		const visible = liveMessages ?? this.agent.state.messages;
+		if (visible.some(message => message.role === "custom" && message.customType === "goal-mode-context")) return;
+		this.#goalContextHash = undefined;
+		this.#goalHashResetReason = "compaction";
+		await this.sendGoalModeContext({ deliverAs: "aside" });
+	}
+
+	/** Remove goal-context messages that are not the current structured objective. */
+	#dropSupersededGoalContext(messages: AgentMessage[], current: string): void {
+		let removed = false;
+		for (let index = messages.length - 1; index >= 0; index--) {
+			const message = messages[index];
+			if (!message || message.role !== "custom" || message.customType !== "goal-mode-context") continue;
+			if (message.content === current) continue;
+			messages.splice(index, 1);
+			removed = true;
+		}
+		if (removed) invalidateConvertToLlmArrayCache(messages);
+	}
+
+	#renderGoalModeContent(): string | null {
+		const inner = this.#goalRuntime.buildActivePrompt();
+		if (!inner) return null;
 		const todoContext = this.#buildGoalTodoContext();
 		const document = prompt.doc(goalModeContextPrompt, {});
-		document.block("goalContext").append(content);
+		document.block("goalContext").append(inner);
 		if (todoContext) document.block("todoContext").append(todoContext);
+		return document.render();
+	}
+
+	#buildGoalModeMessage(): CustomMessage | null {
+		const content = this.#renderGoalModeContent();
+		if (!content) return null;
+		const snapshot = this.#ensureLatencyArmSnapshot();
+		if (snapshot.arms.dsh_goal_hash_shadow === true) {
+			const finalHash = hashGoalFinalString(content);
+			const injected = this.#goalContextHash === undefined;
+			const shadow = adjacentShadow(this.#lastGoalHashShadow, {
+				v: 1,
+				sessionId: this.sessionManager.getSessionId(),
+				goalId: this.#goalModeState?.goal.id ?? "",
+				snapshotFingerprint: snapshot.fingerprint,
+				finalHash,
+				injected,
+				resetReason: injected ? this.#goalHashResetReason : "none",
+			});
+			this.sessionManager.appendCustomEntry(DSH_GOAL_HASH_SHADOW_CUSTOM_TYPE, shadow);
+			this.markLatencyArmFired("dsh_goal_hash_shadow");
+			this.#lastGoalHashShadow = shadow;
+			this.#dshGoalInjected = this.#dshGoalInjected === true || injected;
+			this.#dshAdjacentIdentical = shadow.adjacentIdentical;
+			if (injected) this.#goalContextHash = finalHash;
+			if (!injected) return null;
+		}
 		return {
 			role: "custom",
 			customType: "goal-mode-context",
-			content: document.render(),
+			content,
 			display: false,
 			attribution: "agent",
 			timestamp: Date.now(),
@@ -12847,6 +13789,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			try {
+				await this.ensureModelOptimization();
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
 					// `agent.prompt` claims streaming synchronously before its
 					// first await: this callback fires exactly when this run
@@ -13951,6 +14894,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#workPoolYieldItems.length === 0
 					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
 					: undefined;
+			await this.ensureModelOptimization();
 			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
@@ -14884,8 +15828,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `session_switch` may already have sent the other session's list (the old session's follows).
 	 */
 	#mirrorTodoPhases(): void {
+		const phases = this.#todo.phases;
+		this.#emit({ type: "todo_updated", phases });
 		const backend = this.#todoBackend();
-		if (backend !== undefined) this.#extensionRunner?.syncTodoBackend(backend, this.#todo.phases);
+		if (backend !== undefined) this.#extensionRunner?.syncTodoBackend(backend, phases);
 	}
 
 	/** Put a `todo` call's change to the selected todo backend; see {@link ExtensionRunner.applyTodoBackend}. */
@@ -16039,6 +16985,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#bash.markSessionTransition(bashTransition);
 			await this.#finishBashTransition(bashTransition, true);
+			resetConsultSession(this);
 			// The fork clones the transcript and keeps this recovery state running
 			// under a fresh id, so the work already produced is still this session's.
 			this.#recovery.reanchorServedAttribution(previousSessionId);
@@ -16832,16 +17779,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const keepEvictions = this.#sentImages?.holdEvictions();
-		this.#bash.withBranchTransition(() => {
+		await this.#bash.withBranchTransition(async () => {
 			try {
-				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, {
+				await this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, {
 					startedAt: checkpointState.startedAt,
 				});
 			} catch (error) {
 				logger.warn("Rewind branch checkpoint missing, falling back to root", {
 					error: error instanceof Error ? error.message : String(error),
 				});
-				this.sessionManager.branchWithSummary(null, report, { startedAt: checkpointState.startedAt });
+				await this.sessionManager.branchWithSummary(null, report, { startedAt: checkpointState.startedAt });
 			}
 		});
 		// The cut branch may hold the live preset's entry: record it where the session now continues.
@@ -17066,6 +18013,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// retry-fallback on the error path.
 		if (isChanging) {
 			this.#emit({ type: "model_changed" });
+			this.#advisors.onPrimaryModelChanged();
 		}
 
 		// A model that cannot replay the latest provider-native compaction reads
@@ -17083,6 +18031,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #reconcileModelDependentState(): Promise<void> {
+		const previousInline = this.#pruneToolDescriptions;
+		this.#refreshInlineToolDescriptors();
+		await this.ensureModelOptimization();
+		if (previousInline !== this.#pruneToolDescriptions) await this.proposeHeadRefresh();
 		try {
 			await this.#maintenance.renderArchiveForModel();
 		} catch (error) {
@@ -17454,6 +18406,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether a queued IRC message ends a `wait` (see {@link IrcBridge.hasInterrupts}). */
 	hasIrcInterrupts(): boolean {
 		return this.#irc.hasInterrupts();
+	}
+
+	/** Whether an ordinary (non-interrupt) direct IRC message is parked as an aside. */
+	hasIrcAsides(): boolean {
+		return this.#irc.hasAsides();
+	}
+
+	/** Surfaces and consumes every pending IRC record before automatic injection (see {@link IrcBridge.drainInboxMessages}). */
+	drainPendingIrcInboxMessages(agentId: string, opts?: { ifAny?: (msg: IrcMessage) => boolean }): IrcMessage[] {
+		return this.#irc.drainInboxMessages(agentId, opts);
 	}
 
 	/** Delivers an IRC message into this recipient session. */
@@ -18490,7 +19452,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const defaultThinkingLevel = freshSelection
 				? freshSelection.thinkingLevel
 				: parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings));
-			const configuredServiceTierByFamily = cfgTiers.get(this.settings);
+			const baseServiceTierByFamily = cfgTiers.get(this.settings);
+			const xaiServiceTier = serviceTierSettingToTier(cfgTierXai.get(this.settings));
+			const configuredServiceTierByFamily = xaiServiceTier
+				? { ...baseServiceTierByFamily, xai: xaiServiceTier }
+				: baseServiceTierByFamily;
 			// Restore the thinking selector. Each change persists the configured
 			// selector (`auto` or a concrete level), so prefer it: an `auto` session
 			// resumes in auto mode (reclassifying the next turn) instead of freezing at
@@ -18584,7 +19550,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (claimTaken) {
 				this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
 			}
-			this.sessionManager.restoreState(previousSessionState);
+			await this.sessionManager.restoreState(previousSessionState);
 			uiTeardown?.rollback();
 			this.#secrets.restore(previousObfuscator);
 			this.#restoreSamplingOverrides();
@@ -18845,7 +19811,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						? await this.sessionManager.resolveBranchOrigin(leafId)
 						: undefined;
 					const skipArtifacts = resumeSpillClaims && (await this.#bash.settledOpenSpills());
-					this.sessionManager.createBranchedSession(leafId, {
+					await this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
 						origin,
 						copyArtifacts: options.copyArtifacts,
@@ -18987,7 +19953,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
-				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
+				await this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
 				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
@@ -19357,7 +20323,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			if (summaryText) {
 				// Create summary at target position (can be null for root)
-				const summaryId = this.sessionManager.branchWithSummary(
+				const summaryId = await this.sessionManager.branchWithSummary(
 					newLeafId,
 					summaryText,
 					summaryDetails,
@@ -19365,9 +20331,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 				summaryEntry = this.sessionManager.getEntry(summaryId) as BranchSummaryEntry;
 			} else if (newLeafId === null) {
-				this.sessionManager.resetLeaf();
+				await this.sessionManager.resetLeaf();
 			} else {
-				this.sessionManager.branch(newLeafId);
+				await this.sessionManager.branch(newLeafId);
 			}
 			this.#bash.markSessionTransition(bashTransition);
 			branchTransitioned = true;

@@ -928,6 +928,20 @@ describe("per-call model preflight", () => {
 		expect(await resolvePerCall(perCallCase)).toMatchObject(expected);
 	});
 
+	it.each([
+		["mock/target:high", "mock/target:high,mock/fallback:medium"],
+		["mock/target", "mock/target:high,mock/fallback:medium"],
+	] as const)(
+		"keeps the override fallback chain when per-call model %s restates %s",
+		async (perCallModel, override) => {
+			const policy = await resolvePerCall(
+				pick(perCallModel, { config: { ...REVIEW, "task.agentModelOverrides": { worker: override } } }),
+			);
+			expect(policy.perCallModelGrants).toBeUndefined();
+			expect(policy.modelOverride).toEqual(["mock/target:high", "mock/fallback:medium"]);
+		},
+	);
+
 	// `off` refuses every kind and `eval` refuses task calls; `@smol` is invalid on purpose: the disabled
 	// gate is reported first, so a caller is never told to fix a selector it may not send.
 	it.each<[string, PerCallCase, RegExp]>([
@@ -946,7 +960,17 @@ describe("per-call model preflight", () => {
 		["an unapproved model", pick("mock/target", { config: { modelRoles: {} } }), /not approved/],
 		[
 			"a model for an agent with an override",
-			pick("mock/target", { config: { ...REVIEW, "task.agentModelOverrides": { worker: "mock/target" } } }),
+			pick("mock/other", { config: { ...REVIEW, "task.agentModelOverrides": { worker: "mock/target" } } }),
+			/conflicts with task\.agentModelOverrides/,
+		],
+		[
+			"mock/target:low conflicting with mock/target:high",
+			pick("mock/target:low", { config: { ...REVIEW, "task.agentModelOverrides": { worker: "mock/target:high" } } }),
+			/conflicts with task\.agentModelOverrides/,
+		],
+		[
+			"mock/target:low conflicting with mock/target",
+			pick("mock/target:low", { config: { ...REVIEW, "task.agentModelOverrides": { worker: "mock/target" } } }),
 			/conflicts with task\.agentModelOverrides/,
 		],
 		[

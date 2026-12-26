@@ -1,5 +1,5 @@
 /** Anthropic on-demand compaction: prefix-only requests, signed replay and failure fallback. */
-import { afterEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import {
@@ -34,7 +34,7 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { createAssistantMessage } from "./helpers";
+import { checkpointSummary, createAssistantMessage } from "./helpers";
 
 const NATIVE_SUMMARY = "## Goal\nAudit the handlers.\n\n## Next Steps\n1. Continue with chunk 11.";
 
@@ -164,7 +164,17 @@ const OLD_FILES = {
 	exactTail: true as const,
 };
 
+let previousAnthropicBaseUrl: string | undefined;
+
+beforeEach(() => {
+	// Keep endpoint-policy assertions isolated from an ambient ANTHROPIC_BASE_URL in the caller's shell.
+	previousAnthropicBaseUrl = Bun.env.ANTHROPIC_BASE_URL;
+	delete Bun.env.ANTHROPIC_BASE_URL;
+});
+
 afterEach(() => {
+	if (previousAnthropicBaseUrl === undefined) delete Bun.env.ANTHROPIC_BASE_URL;
+	else Bun.env.ANTHROPIC_BASE_URL = previousAnthropicBaseUrl;
 	vi.restoreAllMocks();
 });
 
@@ -715,7 +725,7 @@ describe("compact() Anthropic native lane", () => {
 				model,
 				{ content: "summarized" },
 				{
-					content: [{ type: "text", text: "summarized" }],
+					content: [{ type: "text", text: checkpointSummary({ "## Goal": "summarized" }) }],
 				},
 			);
 
