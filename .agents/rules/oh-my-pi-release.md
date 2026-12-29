@@ -1,6 +1,6 @@
 ---
 description: "Read for changelog, merge, release, or release-script work."
-globs: ["packages/*/CHANGELOG.md", "scripts/release.ts", "scripts/fix-changelogs.ts", ".omp/commands/release.md"]
+trigger: model_decision
 ---
 
 # Changelog, Merge, and Release

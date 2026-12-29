@@ -1,6 +1,6 @@
 ---
 description: "Read only when building/installing this checkout's omp binary locally."
-globs: ["packages/coding-agent/**", "docs/local-build-install.md", "scripts/link-omp.sh"]
+trigger: model_decision
 ---
 
 # Local `omp` Installation
