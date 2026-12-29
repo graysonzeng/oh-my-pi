@@ -78,7 +78,7 @@ function drainBatch(db: Database): boolean {
 			throw new Error("legacy judgment usage references a missing answer");
 		const copied = db
 			.query(`INSERT INTO judgment_usage(state,results,provider,model,input_tokens,output_tokens,price,created_at)
- SELECT s.id,(SELECT json_group_array(m.answer ORDER BY r.key) FROM json_each(u.results) r JOIN judgment_legacy_answer m ON m.legacy=r.value),
+ SELECT s.id,(SELECT json_group_array(answer) FROM (SELECT m.answer AS answer FROM json_each(u.results) r JOIN judgment_legacy_answer m ON m.legacy=r.value ORDER BY r.key)),
  u.provider,u.model,u.input_tokens,u.output_tokens,u.price,u.created_at FROM usage u JOIN judgment_state s ON s.hash=unhex(u.state) WHERE u.id<=?`)
 			.run(usage);
 		if (db.query("DELETE FROM usage WHERE id<=?").run(usage).changes !== copied.changes)

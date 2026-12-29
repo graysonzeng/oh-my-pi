@@ -192,3 +192,87 @@ JOIN judgment_answer a ON a.id=r.value JOIN judgment_question q ON q.id=a.questi
 		cache.close();
 	}
 });
+
+it("preserves order, duplicates, and empty results arrays during legacy usage migration", async () => {
+	using temp = TempDir.createSync("omp-judgment-order-empty-");
+	const path = temp.join("cache.db");
+	using db = new Database(path);
+	const request = seed(db, "order-empty");
+	const hash = judgmentStateId(request);
+	db.query("UPDATE usage SET results='[100,90,100,90]' WHERE id=1").run();
+	db.query("INSERT INTO usage VALUES(2,?,'[]','provider','served-model',1,2,0.5,6)").run(hash);
+
+	await migrateJudgmentCache(path);
+
+	const answerIds = new Map(
+		db
+			.query<{ name: string; id: number }, []>(
+				"SELECT q.name, a.id FROM judgment_answer a JOIN judgment_question q ON q.id=a.question",
+			)
+			.all()
+			.map(row => [row.name, row.id]),
+	);
+	const aId = answerIds.get("a")!;
+	const bId = answerIds.get("b")!;
+	expect(db.query("SELECT id, results FROM judgment_usage ORDER BY id").all()).toEqual([
+		{ id: 1, results: JSON.stringify([bId, aId, bId, aId]) },
+		{ id: 2, results: "[]" },
+	]);
+});
+
+it("preserves order and duplicates when rekeying duplicate find answers", async () => {
+	using temp = TempDir.createSync("omp-judgment-rekey-order-");
+	const path = temp.join("cache.db");
+	const cache = JudgmentCache.open(path);
+	try {
+		using db = new Database(path);
+		const query = "find duplicates";
+		const file = nameBatch("project", query, [{ path: "/p/parser.ts", rel: "parser.ts", size: 12 }]);
+		const oldFile = `Is the file tagged e000 ("parser.ts") likely to contain what this search is looking for: "${query}"? Judge by its name, size, and place in \`tree\`; apply \`criteria.file\`.`;
+		const cached = cache.lookup("model", file);
+		db.query("INSERT INTO judgment_state VALUES(1,unhex(?),?,1)").run(
+			cached.stateId,
+			Bun.zstdCompressSync(cached.state),
+		);
+		db.run("INSERT INTO judgment_model VALUES(1,'model')");
+		const question = db.query("INSERT INTO judgment_question VALUES(?,?,'noul',?,'null')");
+		question.run(1, "e000", oldFile);
+		question.run(2, "e000", file.questions.e000!.instructions);
+		question.run(3, "other", "Other?");
+		const answer = db.query("INSERT INTO judgment_answer VALUES(?,1,1,?,?,1)");
+		answer.run(10, 2, '{"type":"noul","noul":0.9}');
+		answer.run(90, 3, '{"type":"noul","noul":0.5}');
+		answer.run(100, 1, '{"type":"noul","noul":0.1}');
+		db.run(
+			"INSERT INTO judgment_usage VALUES(1,1,'[100,90,100,90]','p','model',1,1,1,1),(2,1,'[]','p','model',1,1,1,2)",
+		);
+
+		await migrateJudgmentCache(path);
+
+		expect(db.query("SELECT id, results FROM judgment_usage ORDER BY id").all()).toEqual([
+			{ id: 1, results: "[10,90,10,90]" },
+			{ id: 2, results: "[]" },
+		]);
+		expect(db.query("SELECT id FROM judgment_answer ORDER BY id").all()).toEqual([{ id: 10 }, { id: 90 }]);
+	} finally {
+		cache.close();
+	}
+});
+
+it("rejects legacy usage referencing a missing answer and rolls back without deleting source rows", async () => {
+	using temp = TempDir.createSync("omp-judgment-missing-ref-");
+	const path = temp.join("cache.db");
+	using db = new Database(path);
+	const request = seed(db, "missing-ref");
+	const hash = judgmentStateId(request);
+	db.query("UPDATE usage SET results='[90]' WHERE id=1").run();
+	db.query("INSERT INTO usage VALUES(2,?,'[100,999]','provider','served-model',10,20,1.25,6)").run(hash);
+
+	await expect(migrateJudgmentCache(path)).rejects.toThrow("legacy judgment usage references a missing answer");
+
+	expect(db.query("SELECT id, results FROM usage ORDER BY id").all()).toEqual([
+		{ id: 1, results: "[90]" },
+		{ id: 2, results: "[100,999]" },
+	]);
+	expect(db.query("SELECT count(*) AS count FROM judgment_usage").get()).toEqual({ count: 0 });
+});
