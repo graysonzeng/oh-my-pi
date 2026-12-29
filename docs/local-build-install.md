@@ -86,21 +86,21 @@ created by the current build; never delete pre-existing user files.
 
 ## Latest verified baseline
 
-Last updated: 2026-12-25 (Asia/Shanghai).
+Last updated: 2026-12-29 (Asia/Shanghai).
 
 | Item | Verified value |
 |---|---|
-| Source commit | `0d37916dd7` (branch `workflow`, pushed to `origin/workflow`; merge of `origin/main` `99c85c3874` [19.8.4] and `origin/workflow` `ae7d271e10`), built with Bun 1.4.4 from `/Users/sheng/tencent/oh-my-pi`; no uncommitted tracked changes under `packages/` or `crates/`. |
-| Package version | `omp/19.8.4` |
+| Source commit | `96bc11d524` (branch `workflow`, pushed to `origin/workflow`; includes upstream `19.8.14` merge `19bcaa1830`, Batch 1 `af7814d891`, and Batch 2 `96bc11d524`), built with Bun 1.4.4 from `/Users/sheng/tencent/oh-my-pi`; no uncommitted tracked changes under `packages/` or `crates/`. |
+| Package version | `omp/19.8.14` |
 | Artifact | `packages/coding-agent/dist/omp` |
 | Installed path | `/Users/sheng/.local/bin/omp` (default `PATH`; `~/.bun/bin/omp` remains a dev-launcher symlink to this checkout's `packages/coding-agent/scripts/omp`) |
-| SHA-256 | `5082c9ffb385bb523a7b3f4fa37c46bb2227932d796a947d52747583b7166ca2` |
-| Native SHA-256 | `e0763dc755bbe53f529e42b8fcc0dc7668040afd03f1abeddc5f29307f3e73e4` (`packages/natives/native/pi_natives.darwin-arm64.node`, rebuilt for `19.8.4` with `bun --cwd=packages/natives run build`) |
-| Rollback backup | `/Users/sheng/.local/bin/omp.pre-local-build.20261225-1984` (`a968997ebab4f6198f605672196693f4315f5fcf4da7b585989340628b431294`, previous `omp/18.20.1`) |
+| SHA-256 | `c253c548cc20d61f0de182e978eaf90e458a5e7b131dff5fcaf38b354106bee3` |
+| Native SHA-256 | `427a01ab4338ebd4b9bdd2b9d428d4c0e6d40be858d12c95fb9e0267a0262a39` (`packages/natives/native/pi_natives.darwin-arm64.node`, rebuilt for `19.8.14` with `bun --cwd=packages/natives run build`) |
+| Rollback backup | `/Users/sheng/.local/bin/omp.pre-local-build.20261229-19814` (`5082c9ffb385bb523a7b3f4fa37c46bb2227932d796a947d52747583b7166ca2`, previous `omp/19.8.4`) |
 | Artifact type | adhoc-signed arm64 Mach-O executable |
-| Gates | `OMP_FORCE_RUST_TASKS=1 bun check` exit 0 (`oxlint` 53 warnings / 0 errors, `oxfmt` clean, `check:ts` 12.51s, `check:rs` 30.46s); Phase 2 `bun run test:rs` 8,993 pass / 3 fail / 6 skip (`entr::watching::postponing_waits_for_the_first_change`, `git::guard::tests::a_finished_rebase_is_not_a_conflict`, `a_suspended_loop_takes_the_rest_of_the_loop_with_it`); Phase 2b 15-file spot check 322 pass / 3 skip / 0 fail (`review.test.ts` re-run 45 pass / 0 fail); Round-2 `neon-review` APPROVE (0 `[Blocking]`); Phase 3 on `4b8435711c` 11/11 E2E + 4/4 ablations RED & restored; Round-2 incremental E2E on `0d37916dd7` PASS (`--version`/`--smoke-test`/`codesign`/live `-p`/live `--mode json` + `read`; 4 targeted test files 73 pass / 2 fail on known upstream 19.8.4 `read-pagination-fidelity.test.ts` `:84`/`:L84`); local native + binary rebuild; artifact `--version`/`--help`/`stats --summary`/type/signature/checksum/`--smoke-test`; staged signature; installed `/Users/sheng/.local/bin/omp` path/type/version/checksum/`--smoke-test`/live `-p` (`OK`) |
+| Gates | `bun --cwd=packages/natives run build` (`local` profile in 2m 16s); `bun --cwd=packages/coding-agent run check` exit 0 (`oxlint` 50 warnings / 0 errors, `oxfmt` clean, `check:types` 6,770 files in 1.59s, `check:defaults` clean); `bun --cwd=packages/coding-agent run build`; artifact `--version`/`--help`/`stats --summary`/type/`codesign -v`/checksum/`--smoke-test`; staged `codesign -v`; installed `/Users/sheng/.local/bin/omp` type/`codesign -v`/checksum/`--version`/`--smoke-test`; `~/.bun/bin/omp` `--version`/`--smoke-test` |
 
-The installed checksum matched the build artifact, both artifact and installed
-`--smoke-test` returned `smoke-test: ok`, and default `PATH` resolved `omp` to
-`/Users/sheng/.local/bin/omp` (`omp/19.8.4`). The previous installed command
-remains available at the rollback path above.
+The installed checksum matched the build artifact, artifact, installed, and dev-launcher
+`--smoke-test` runs all returned `smoke-test: ok`, and `/Users/sheng/.local/bin/omp`
+reports `omp/19.8.14`. The previous installed command remains available at the rollback
+path above.
