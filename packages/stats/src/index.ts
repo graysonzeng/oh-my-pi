@@ -19,7 +19,7 @@ export {
 	smokeTestSyncWorker,
 	syncAllSessions,
 } from "./aggregator";
-export { closeDb } from "./db";
+export { closeDb, getCompactionStatsByMethod } from "./db";
 export { refreshRollups } from "./rollup";
 export type { StatsJudge, StatsJudgeProvider } from "./frustration";
 export { getGainDashboardStats } from "./gain-aggregator";
@@ -40,6 +40,7 @@ export {
 } from "./spotlight-aggregator";
 export type {
 	AggregatedStats,
+	CompactionMethodStats,
 	DashboardStats,
 	FolderStats,
 	MessageStats,

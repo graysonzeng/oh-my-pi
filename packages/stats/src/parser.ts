@@ -17,6 +17,7 @@ import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getSessionsDir, isEnoent, readLines } from "@oh-my-pi/pi-utils";
 import type {
 	AgentType,
+	CompactionStats,
 	MessageStatsInput,
 	SessionEntry,
 	SessionMessageEntry,
@@ -138,6 +139,23 @@ function extractSnapcompactCompaction(
 	const ts = typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
 	if (!Number.isFinite(ts)) return null;
 	return { sessionFile, entryId: id, folder, timestamp: ts, tokensBefore, tokensAfter };
+}
+
+/**
+ * Build the row for a compaction entry of any recorded method. Legacy entries
+ * without `method` or `tokensAfter` and malformed ones yield null.
+ */
+function extractCompaction(sessionFile: string, folder: string, entry: SessionEntry): CompactionStats | null {
+	if (entry.type !== "compaction") return null;
+	const { id, timestamp, method, tokensBefore, tokensAfter } = entry as SessionTypedEntry;
+	if (typeof id !== "string" || id.length === 0) return null;
+	if (typeof method !== "string") return null;
+	const trimmedMethod = method.trim();
+	if (trimmedMethod.length === 0) return null;
+	if (!isFiniteCount(tokensBefore) || !isFiniteCount(tokensAfter)) return null;
+	const ts = typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
+	if (!Number.isFinite(ts)) return null;
+	return { sessionFile, entryId: id, folder, timestamp: ts, method: trimmedMethod, tokensBefore, tokensAfter };
 }
 
 function parseApprovalTimestamp(value: unknown, fallbackEntryTimestamp?: string): number | undefined {
@@ -802,6 +820,7 @@ export interface ParseSessionResult {
 	toolResults: ToolResultLink[];
 	toolApprovals: ToolApprovalStats[];
 	snapcompactCompactions: SnapcompactCompactionStats[];
+	compactions: CompactionStats[];
 	spotlight: SpotlightParseRows;
 	newOffset: number;
 	parserState?: SessionParserState;
@@ -855,6 +874,7 @@ export async function parseSessionFile(
 	const toolResults: ToolResultLink[] = [];
 	const approvalsById = new Map<string, ToolApprovalStats>();
 	const snapcompactCompactions: SnapcompactCompactionStats[] = [];
+	const compactions: CompactionStats[] = [];
 	// First call per id: the row `INSERT OR IGNORE` keeps, so it can be written with its result.
 	const callsById = new Map<string, ToolCallStats>();
 	let spotlight = new SpotlightCollector(sessionPath, folder, emptySpotlightState());
@@ -871,9 +891,11 @@ export async function parseSessionFile(
 			currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
 			return;
 		}
-		const compaction = extractSnapcompactCompaction(sessionPath, folder, entry);
-		if (compaction) {
-			snapcompactCompactions.push(compaction);
+		if (entry.type === "compaction") {
+			const snapcompact = extractSnapcompactCompaction(sessionPath, folder, entry);
+			if (snapcompact) snapcompactCompactions.push(snapcompact);
+			const compaction = extractCompaction(sessionPath, folder, entry);
+			if (compaction) compactions.push(compaction);
 			return;
 		}
 		const approval = extractToolApproval(sessionPath, folder, entry);
@@ -995,6 +1017,7 @@ export async function parseSessionFile(
 				toolResults: [],
 				toolApprovals: [],
 				snapcompactCompactions: [],
+				compactions: [],
 				spotlight: emptySpotlightRows(),
 				newOffset: fromOffset,
 			};
@@ -1011,6 +1034,7 @@ export async function parseSessionFile(
 		toolResults,
 		toolApprovals: [...approvalsById.values()],
 		snapcompactCompactions,
+		compactions,
 		spotlight: spotlight.rows,
 		newOffset,
 		reset,
