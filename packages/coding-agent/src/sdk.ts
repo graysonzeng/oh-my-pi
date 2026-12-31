@@ -343,6 +343,7 @@ import {
 	type BuildSystemPromptResult,
 	buildSystemPrompt as buildSystemPromptInternal,
 	composeAppendPrompt,
+	filterUserAgentsMd,
 	loadDiscoveredAppendSystemPrompt,
 	loadProjectContextFiles as loadContextFilesInternal,
 	loadSystemPromptTemplateFile,
@@ -2410,7 +2411,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// session-context build, tool creation, MCP discovery, and extension discovery.
 	const excludeAgentsMd = options.excludeAgentsMd === true;
 	const contextFileFilter = <T extends { path: string }>(files: T[]): T[] =>
-		excludeAgentsMd ? withoutAgentsMd(files) : files;
+		excludeAgentsMd ? withoutAgentsMd(files) : filterUserAgentsMd(files, agentDir);
 	let pinnedRules = options.rules;
 	let pinnedContextFiles = options.contextFiles
 		? contextFileFilter(options.contextFiles)

@@ -10,6 +10,7 @@ import { type InbandTool, renderToolInventory } from "@oh-my-pi/pi-ai/dialect";
 import type { DelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import {
 	$env,
+	$flag,
 	type CgroupLimits,
 	formatBytes,
 	getAgentDir,
@@ -18,6 +19,7 @@ import {
 	isEnoent,
 	isInteractiveHost,
 	logger,
+	normalizePathForComparison,
 	prompt,
 	readCgroupLimits,
 } from "@oh-my-pi/pi-utils";
@@ -370,6 +372,18 @@ export function withoutAgentsMd<T extends { path: string }>(files: T[]): T[] {
 	return files.filter(file => path.basename(file.path).toLowerCase() !== "agents.md");
 }
 
+/** Project files carry a depth even when the SDK uses the project root as agentDir. */
+export function filterUserAgentsMd<T extends { path: string; depth?: number }>(files: T[], agentDir: string): T[] {
+	if (!$flag("OMP_NO_USER_AGENTS")) return files;
+	const userDir = normalizePathForComparison(agentDir);
+	return files.filter(
+		file =>
+			file.depth !== undefined ||
+			path.basename(file.path) !== "AGENTS.md" ||
+			normalizePathForComparison(path.dirname(file.path)) !== userDir,
+	);
+}
+
 /**
  * Load all project context files using the capability API.
  * Returns {path, content, depth} entries for all discovered context files.
@@ -380,7 +394,7 @@ export async function loadProjectContextFiles(
 ): Promise<Array<{ path: string; content: string; depth?: number }>> {
 	const resolvedCwd = options.cwd ?? getProjectDir();
 
-	const result = await loadCapability(contextFileCapability.id, {
+	const result = await loadCapability<ContextFile>(contextFileCapability.id, {
 		cwd: resolvedCwd,
 		disabledExtensions: options.disabledExtensions,
 	});
@@ -390,8 +404,7 @@ export async function loadProjectContextFiles(
 	// resolution base so relative imports work the same way Claude Code,
 	// Goose, and other tools document.
 	const files = await Promise.all(
-		result.items.map(async item => {
-			const contextFile = item as ContextFile;
+		filterUserAgentsMd(result.items, getAgentDir()).map(async contextFile => {
 			return {
 				path: contextFile.path,
 				content: await expandAtImports(contextFile.content, contextFile.path),
