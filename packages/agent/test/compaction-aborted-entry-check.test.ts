@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "bun:test";
-import { compact } from "@oh-my-pi/pi-agent-core/compaction";
+import { compact, REQUIRED_CHECKPOINT_SUMMARY_HEADINGS } from "@oh-my-pi/pi-agent-core/compaction";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { makePreparation, SPLIT_TURN, sonnet, textReply } from "./helpers/tagent2";
 
@@ -49,7 +49,7 @@ describe("pre-aborted compaction fail-fast", () => {
 		const reason = new Error("caller cancelled compaction");
 		const completeImpl = vi.fn(async () => {
 			controller.abort(reason);
-			return textReply("history summary");
+			return textReply(REQUIRED_CHECKPOINT_SUMMARY_HEADINGS.map(h => `${h}\nNone`).join("\n\n"));
 		});
 
 		const error = await compact(makePreparation(), sonnet(), "key", undefined, controller.signal, {

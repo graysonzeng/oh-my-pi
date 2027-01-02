@@ -400,9 +400,30 @@ it.each([false, true])(
 		}
 		// Each firing of the idle timer asks whether messages are pending and re-arms if so: a second ask means the
 		// first firing ran to its end without parking the agent.
-		const pendingAsked = vi.spyOn(session, "ircWakesPending", "get");
+		let pendingAsked = 0;
+		const ownDescriptor = Object.getOwnPropertyDescriptor(session, "ircWakesPending");
+		let owner: object | null = session;
+		let descriptor: PropertyDescriptor | undefined;
+		while (owner && !descriptor) {
+			descriptor = Object.getOwnPropertyDescriptor(owner, "ircWakesPending");
+			owner = Object.getPrototypeOf(owner);
+		}
+		const getter = descriptor?.get;
+		if (!getter) throw new Error("ircWakesPending getter is missing");
+		Object.defineProperty(session, "ircWakesPending", {
+			configurable: true,
+			get() {
+				pendingAsked++;
+				return getter.call(session);
+			},
+		});
 		const status = () => AgentRegistry.global().get(AGENT_ID)?.status;
-		while (pendingAsked.mock.calls.length < 2 && status() !== "parked") await Bun.sleep(1);
+		try {
+			while (pendingAsked < 2 && status() !== "parked") await Bun.sleep(1);
+		} finally {
+			if (ownDescriptor) Object.defineProperty(session, "ircWakesPending", ownDescriptor);
+			else Reflect.deleteProperty(session, "ircWakesPending");
+		}
 		expect(status()).not.toBe("parked");
 		if (pooled) await session.setWorkPoolYieldItems([]);
 		else release();

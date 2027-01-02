@@ -651,7 +651,8 @@ describe("snapcompact archive read by another model", () => {
 
 	it.each([
 		["tries a text-only fallback", 200_000, "glm-5"],
-		["skips a text-only fallback", 280_000, "z-ai/glm-5.3-flash"],
+		// The default 60% compaction cap trims text archives further, so this request needs more tokens to exceed the fallback window.
+		["skips a text-only fallback", 320_000, "z-ai/glm-5.3-flash"],
 	] as const)(
 		"%s after a %i-token request that image limits left with some of the archive's frames",
 		async (_, input, retriedOn) => {
