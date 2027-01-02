@@ -179,7 +179,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		maybeAutoRedeemReset: async () => ({ restored: false }),
 		runAutoCompaction: async () => ({ continuationScheduled: false }) as RecoveryCompactionResult,
 		shakeForRequestBodyReadTimeout: async () => options.shakeSucceeds === true,
-		withBranchTransition: <T>(operation: () => T): T => operation(),
+		withBranchTransition: async <T>(operation: () => T | Promise<T>): Promise<T> => operation(),
 	};
 }
 

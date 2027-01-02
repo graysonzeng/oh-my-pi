@@ -23,6 +23,7 @@
  * focused kind's widget (an editor turns them into `edit` events); clicks
  * resolve through the last frame's hit regions.
  */
+import { withLoopPhase } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type {
 	FramePlan,
@@ -846,7 +847,7 @@ export class TermBackend {
 			this.#disposeWatch = undefined;
 			this.#clock.set(Date.now());
 		}
-		this.#present();
+		withLoopPhase("ui.render", () => this.#present());
 	}
 
 	#present(): void {
@@ -1804,13 +1805,15 @@ export class TermBackend {
 	}
 
 	#routeInput(event: InputEvent, intercept: boolean): void {
-		if (!this.#running && this.#options.screen?.() === "fullscreen") return;
-		if (event.type === "focus") {
-			// A focus-in can arrive over a page or during a live screen-mode switch.
-			this.#pointerFocused = event.focused;
-			if (!event.focused && this.#window) this.clearHover();
-		} else if (event.type === "mouse" && this.#window && !this.#acceptsMouse(event.mouse)) return;
-		if (!this.#searchInput(event) && !(intercept && this.#options.intercept?.(event))) this.#onInput(event);
+		withLoopPhase("ui.input", () => {
+			if (!this.#running && this.#options.screen?.() === "fullscreen") return;
+			if (event.type === "focus") {
+				// A focus-in can arrive over a page or during a live screen-mode switch.
+				this.#pointerFocused = event.focused;
+				if (!event.focused && this.#window) this.clearHover();
+			} else if (event.type === "mouse" && this.#window && !this.#acceptsMouse(event.mouse)) return;
+			if (!this.#searchInput(event) && !(intercept && this.#options.intercept?.(event))) this.#onInput(event);
+		});
 	}
 
 	/**

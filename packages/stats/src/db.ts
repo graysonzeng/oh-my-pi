@@ -25,6 +25,8 @@ import {
 } from "./spotlight-ingest";
 import type {
 	AgentType,
+	CompactionMethodStats,
+	CompactionStats,
 	DailyActivityPoint,
 	FrustrationCounts,
 	MessageStats,
@@ -159,6 +161,10 @@ const SPOTLIGHT_TOGGLE_BACKFILL_KEY = "spotlight_v6_toggle";
 // `tokensAfter` only since this date, so older cursors stay put.
 const SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY = "snapcompact_compactions_v1";
 const SNAPCOMPACT_COMPACTIONS_SINCE_MS = Date.parse("2026-08-20T00:00:00Z");
+// All-method compactions are filled by the parser; transcripts ingested before
+// the table existed are re-parsed once. Compaction entries carry `method` and
+// `tokensAfter` only since SNAPCOMPACT_COMPACTIONS_SINCE_MS, so older cursors stay put.
+const COMPACTIONS_BACKFILL_KEY = "compactions_v1";
 // `messages.purpose` is filled by the parser from `model_usage` entries, which
 // rows ingested before the column existed stored as anonymous assistant rows;
 // their transcripts are re-parsed once, which also picks up the
@@ -456,6 +462,20 @@ function initializeStatsDatabase(database: Database): void {
 		) WITHOUT ROWID;
 		CREATE INDEX IF NOT EXISTS idx_snapcompact_compactions_entry ON snapcompact_compactions(entry_id, timestamp);
 
+		-- All-method compactions: the session's context estimate before and after each compaction by method.
+		CREATE TABLE IF NOT EXISTS compactions (
+			session_file TEXT NOT NULL,
+			entry_id TEXT NOT NULL,
+			folder TEXT NOT NULL,
+			timestamp INTEGER NOT NULL,
+			method TEXT NOT NULL,
+			tokens_before INTEGER NOT NULL,
+			tokens_after INTEGER NOT NULL,
+			PRIMARY KEY (session_file, entry_id)
+		) WITHOUT ROWID;
+		CREATE INDEX IF NOT EXISTS idx_compactions_method_ts ON compactions(method, timestamp);
+		CREATE INDEX IF NOT EXISTS idx_compactions_entry ON compactions(entry_id, timestamp);
+
 		-- Tool approval prompts and their resolutions, keyed by (session_file, tool_call_id).
 		CREATE TABLE IF NOT EXISTS tool_approvals (
 			session_file TEXT NOT NULL,
@@ -645,6 +665,7 @@ function initializeStatsDatabase(database: Database): void {
 	reparseSpotlightSessions(database, SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY);
 	reparseModifiedSince(database, SPOTLIGHT_TOGGLE_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
 	reparseModifiedSince(database, SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY, SNAPCOMPACT_COMPACTIONS_SINCE_MS);
+	reparseModifiedSince(database, COMPACTIONS_BACKFILL_KEY, SNAPCOMPACT_COMPACTIONS_SINCE_MS);
 	reparseModifiedSince(database, MODEL_USAGE_PURPOSE_BACKFILL_KEY, MODEL_USAGE_SINCE_MS);
 	reparseModifiedSince(database, TOOL_APPROVALS_BACKFILL_KEY, TOOL_APPROVALS_SINCE_MS);
 	ensureRollupSchema(database);
@@ -1256,6 +1277,20 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 						.query("DELETE FROM snapcompact_compactions WHERE session_file = ? AND entry_id = ?")
 						.run(sessionFile, stored.entry_id).changes;
 				}
+				const parsedAllCompactions = new Map(result.compactions.map(row => [row.entryId, row]));
+				const storedAllCompactions = database
+					.query<{ entry_id: string; timestamp: number }, [string]>(
+						"SELECT entry_id, timestamp FROM compactions WHERE session_file = ?",
+					)
+					.all(sessionFile);
+				for (const stored of storedAllCompactions) {
+					const parsed = parsedAllCompactions.get(stored.entry_id);
+					if (parsed?.timestamp === stored.timestamp) continue;
+					reconcile = true;
+					changes += database
+						.query("DELETE FROM compactions WHERE session_file = ? AND entry_id = ?")
+						.run(sessionFile, stored.entry_id).changes;
+				}
 				if (replace) {
 					if (messages.length > 0) {
 						changes += database.query("DELETE FROM messages WHERE session_file = ?").run(sessionFile).changes;
@@ -1284,6 +1319,7 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 			updateToolResults(parsedRows(writes, result => result.toolResults)) +
 			upsertToolApprovals(parsedRows(writes, result => result.toolApprovals)) +
 			insertSnapcompactCompactions(parsedRows(writes, result => result.snapcompactCompactions)) +
+			upsertCompactions(parsedRows(writes, result => result.compactions)) +
 			insertSpotlightSessions(parsedRows(writes, result => result.spotlight.sessions)) +
 			updateSpotlightTitles(parsedRows(writes, result => result.spotlight.titles)) +
 			upsertSpotlightShapes(parsedRows(writes, result => result.spotlight.shapes)) +
@@ -2194,6 +2230,85 @@ export function insertSnapcompactCompactions(rows: Iterable<SnapcompactCompactio
 		}
 		return writer.finish();
 	});
+}
+
+/**
+ * Upsert compaction rows across all methods. Forked transcripts copy compaction
+ * entries verbatim, so the fork guard keeps one row per entry across the lineage
+ * while same-file rewrites refresh changed fields in place.
+ */
+export function upsertCompactions(rows: Iterable<CompactionStats>): number {
+	if (!db) return 0;
+	const writer = new ChunkedInsert(db, {
+		verb: "INSERT",
+		table: "compactions",
+		columns: ["session_file", "entry_id", "folder", "timestamp", "method", "tokens_before", "tokens_after"],
+		identity: ["entry_id", "timestamp"],
+		upsert: `ON CONFLICT(session_file, entry_id) DO UPDATE SET
+			folder = excluded.folder,
+			timestamp = excluded.timestamp,
+			method = excluded.method,
+			tokens_before = excluded.tokens_before,
+			tokens_after = excluded.tokens_after
+			WHERE compactions.folder IS NOT excluded.folder
+				OR compactions.timestamp IS NOT excluded.timestamp
+				OR compactions.method IS NOT excluded.method
+				OR compactions.tokens_before IS NOT excluded.tokens_before
+				OR compactions.tokens_after IS NOT excluded.tokens_after`,
+	});
+	return atomically(db, () => {
+		for (const row of rows) {
+			writer.add(
+				row.sessionFile,
+				[row.entryId, row.timestamp],
+				[row.sessionFile, row.entryId, row.folder, row.timestamp, row.method, row.tokensBefore, row.tokensAfter],
+			);
+		}
+		return writer.finish();
+	});
+}
+
+interface CompactionMethodSqlRow {
+	method: string;
+	count: number;
+	total_tokens_before: number;
+	total_tokens_after: number;
+	saved_tokens: number;
+}
+
+/**
+ * Aggregate compaction counts and token savings grouped by compaction method.
+ * When `since` is a positive Unix timestamp in ms, only compactions at or after
+ * `since` are included.
+ */
+export function getCompactionStatsByMethod(
+	database: Database | null = db,
+	since?: number | null,
+): CompactionMethodStats[] {
+	if (!database) return [];
+	const hasSince = hasRangeCutoff(since);
+	const sql = `
+		SELECT
+			method,
+			COUNT(*) AS count,
+			SUM(tokens_before) AS total_tokens_before,
+			SUM(tokens_after) AS total_tokens_after,
+			SUM(CASE WHEN tokens_before > tokens_after THEN tokens_before - tokens_after ELSE 0 END) AS saved_tokens
+		FROM compactions
+		${hasSince ? "WHERE timestamp >= ?" : ""}
+		GROUP BY method
+		ORDER BY count DESC, method ASC
+	`;
+	const rows = hasSince
+		? database.query<CompactionMethodSqlRow, [number]>(sql).all(since)
+		: database.query<CompactionMethodSqlRow, []>(sql).all();
+	return rows.map(row => ({
+		method: row.method,
+		count: row.count,
+		totalTokensBefore: row.total_tokens_before,
+		totalTokensAfter: row.total_tokens_after,
+		savedTokens: row.saved_tokens,
+	}));
 }
 
 /**

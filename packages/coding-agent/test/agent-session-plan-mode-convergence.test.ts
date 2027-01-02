@@ -141,6 +141,7 @@ describe("AgentSession plan-mode convergence", () => {
 			advisorResponses: [call("advise", { note: "tighten the plan", severity: "concern" })],
 		});
 		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		session.settings.override("advisor.allowSameModel", true);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 
 		const advisor = session.getAdvisorAgent()!;

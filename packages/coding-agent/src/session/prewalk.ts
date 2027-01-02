@@ -62,17 +62,16 @@ const PLAN_YOLO_HANDOFF_MESSAGE_TYPE = "plan-yolo-handoff";
  * model mid-investigation (issue #7312); an unresolved tier declines the switch
  * too. Exec-tier tool commands (test runners, remote commands, and any tool
  * without a declared approval) count no more than a plain shell command, which
- * never arms the hand-off (issue #19002). MCP approval stays conservatively
- * `write`, so an MCP tool the server declared read-only is excluded through the
- * hint its dispatch recorded for the tool that ran.
+ * never arms the hand-off (issue #19002). An `eval` cell counts when a nested
+ * session tool is a genuine mutation (same `touchesNoFiles`/`xdev.tier` rule),
+ * so PTC/Code Mode work still arms the hand-off. MCP approval stays
+ * conservatively `write`, so an MCP tool the server declared read-only is
+ * excluded through the hint its dispatch recorded for the tool that ran.
  */
 function prewalkImplementationTool(result: ToolResultMessage): string | undefined {
-	if (PREWALK_ACTION_TOOLS[result.toolName]) {
-		const details = result.details;
-		const touchesNoFiles =
-			!!details && typeof details === "object" && "touchesNoFiles" in details && details.touchesNoFiles === true;
-		return touchesNoFiles ? undefined : result.toolName;
-	}
+	if (result.toolName === "eval") return evalNestedMutationTool(result.details);
+	const direct = mutatingActionTool(result.toolName, result.details);
+	if (direct) return direct;
 	return toolCommandDispatches(result.toolName, result).find(
 		dispatch => dispatch.mode === "execute" && dispatch.tier === "write" && dispatch.readOnlyHint !== true,
 	)?.tool;
@@ -86,6 +85,47 @@ export function canArmPrewalkHandoff(toolNames: readonly string[]): boolean {
 	return toolNames.some(
 		name => Object.hasOwn(PREWALK_ACTION_TOOLS, name) || Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, name),
 	);
+}
+
+function mutatingActionTool(toolName: string, details: unknown): string | undefined {
+	if (!PREWALK_ACTION_TOOLS[toolName]) return undefined;
+	if (!details || typeof details !== "object") return toolName;
+	if ("touchesNoFiles" in details && details.touchesNoFiles === true) return undefined;
+	// A direct filesystem edit/write carries no `xd://` dispatch metadata.
+	if (!("xdev" in details) || !details.xdev) return toolName;
+	const xdev = details.xdev;
+	// Device dispatch: switch only on the mutation tier. An absent tier (help
+	// lookup, unresolved approval) declines the switch.
+	if (typeof xdev !== "object" || !("tier" in xdev) || xdev.tier !== "write") return undefined;
+	return !("readOnlyHint" in xdev && xdev.readOnlyHint === true) ? toolName : undefined;
+}
+
+function evalNestedMutationTool(details: unknown): string | undefined {
+	for (const event of collectEvalStatusEvents(details)) {
+		const tool = mutatingActionTool(event.op, event);
+		if (tool) return tool;
+	}
+	return undefined;
+}
+
+function collectEvalStatusEvents(details: unknown): Array<{ op: string } & Record<string, unknown>> {
+	if (!details || typeof details !== "object") return [];
+	const events: Array<{ op: string } & Record<string, unknown>> = [];
+	const take = (value: unknown): void => {
+		if (!Array.isArray(value)) return;
+		for (const event of value) {
+			if (event && typeof event === "object" && "op" in event && typeof event.op === "string") {
+				events.push(event as { op: string } & Record<string, unknown>);
+			}
+		}
+	};
+	take("statusEvents" in details ? details.statusEvents : undefined);
+	if ("cells" in details && Array.isArray(details.cells)) {
+		for (const cell of details.cells) {
+			if (cell && typeof cell === "object" && "statusEvents" in cell) take(cell.statusEvents);
+		}
+	}
+	return events;
 }
 
 /** Capabilities the prewalk coordinator borrows from its owning session. */

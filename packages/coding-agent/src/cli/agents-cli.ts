@@ -64,12 +64,15 @@ function toFrontmatter(agent: AgentDefinition): Record<string, unknown> {
 	if (agent.mcp !== undefined) frontmatter.mcp = agent.mcp.length === 0 ? "none" : agent.mcp;
 	if (agent.model && agent.model.length > 0) frontmatter.model = agent.model;
 	if (agent.thinkingLevel) frontmatter.thinkingLevel = agent.thinkingLevel;
+	if (agent.maxEffort) frontmatter.maxEffort = agent.maxEffort;
+	if (agent.outputTruncation === false) frontmatter.outputTruncation = false;
 	if (agent.output !== undefined) frontmatter.output = agent.output;
 	if (agent.blocking) frontmatter.blocking = true;
 	if (agent.structured) frontmatter.structured = true;
 	if (agent.autoloadSkills !== undefined) frontmatter.autoloadSkills = agent.autoloadSkills;
 	if (agent.skills !== undefined) frontmatter.skills = agent.skills;
 	if (agent.readSummarize !== undefined) frontmatter.readSummarize = agent.readSummarize;
+	if (agent.shadowReview !== undefined) frontmatter.shadowReview = agent.shadowReview;
 	if (agent.memory !== undefined) frontmatter.memory = agent.memory;
 	if (agent.prewalk !== undefined) frontmatter.prewalk = agent.prewalk;
 	if (agent.advisor !== undefined) frontmatter.advisor = agent.advisor;

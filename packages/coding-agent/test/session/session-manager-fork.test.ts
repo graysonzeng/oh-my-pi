@@ -314,7 +314,7 @@ describe("SessionManager.forkFrom", () => {
 		const tanFile = tan.getSessionFile()!;
 		await tan.appendMessage({ role: "user", content: "keep", timestamp: 3 });
 		const whole = (await tan.fork())?.newSessionFile;
-		const rewound = tan.createBranchedSession("u1", { trigger: "rewind" });
+		const rewound = await tan.createBranchedSession("u1", { trigger: "rewind" });
 		await tan.flush();
 
 		expect((await readSessionInfo(source.sourceFile))?.forkTrigger).toBeUndefined();
@@ -338,13 +338,13 @@ describe("SessionManager.forkFrom", () => {
 		const base = headerNow().id;
 
 		// Back to after the first reply: a branch of the source.
-		manager.createBranchedSession("a1", { trigger: "rewind" });
+		await manager.createBranchedSession("a1", { trigger: "rewind" });
 		const first = headerNow().id;
 		expect(headerNow()).toMatchObject({ forkedAt: "a1", branchOf: base });
 		const u3 = manager.appendMessage({ role: "user", content: "property tests", timestamp: 3 });
 
 		// From that copy, back to the same point again: still a branch of the source, a sibling of `first`.
-		manager.createBranchedSession("a1", { trigger: "edit" });
+		await manager.createBranchedSession("a1", { trigger: "edit" });
 		expect(headerNow()).toMatchObject({ branchOf: base });
 
 		// From `first`'s own turn: a branch of `first`.
@@ -358,7 +358,7 @@ describe("SessionManager.forkFrom", () => {
 			undefined,
 			{ suppressBreadcrumb: true },
 		);
-		reopened.createBranchedSession(u3, { trigger: "retry" });
+		await reopened.createBranchedSession(u3, { trigger: "retry" });
 		expect(reopened.getHeader()).toMatchObject({ forkedAt: u3, branchOf: first });
 		// Back to the very start from there: the source's branch again.
 		await reopened.newSession({ parentSession: reopened.getSessionFile(), forkTrigger: "rewind" });
@@ -408,7 +408,10 @@ describe("SessionManager.forkFrom", () => {
 			for (let cycle = 0; cycle < 3; cycle++) {
 				const turn = manager.appendMessage({ role: "user", content: `turn ${cycle}`, timestamp: cycle + 1 });
 				const previous = manager.getHeader()!.id;
-				manager.createBranchedSession(turn, { trigger: "edit", origin: await manager.resolveBranchOrigin(turn) });
+				await manager.createBranchedSession(turn, {
+					trigger: "edit",
+					origin: await manager.resolveBranchOrigin(turn),
+				});
 				expect(manager.getHeader()).toMatchObject({ forkedAt: turn, branchOf: previous });
 				branches.push({ id: manager.getHeader()!.id, turn, file: manager.getSessionFile()! });
 			}
@@ -417,7 +420,7 @@ describe("SessionManager.forkFrom", () => {
 				await fs.rename(branches[0]!.file, path.join(path.dirname(branches[0]!.file), "current.jsonl"));
 			// Back to the second cycle's turn, written in the first edit's own session: past two copied prefixes.
 			const origin = await manager.resolveBranchOrigin(branches[1]!.turn);
-			manager.createBranchedSession(branches[1]!.turn, { trigger: "rewind", origin });
+			await manager.createBranchedSession(branches[1]!.turn, { trigger: "rewind", origin });
 			expect(manager.getHeader()).toMatchObject({ forkedAt: branches[1]!.turn, branchOf: branches[0]!.id });
 			await manager.close();
 		},
@@ -440,7 +443,8 @@ describe("SessionManager.forkFrom", () => {
 		expect((await headerOf(copy.file))?.inheritedThroughEntryId).toBe("a1");
 		// A branch that ends before the marker keeps the inherited prefix ending at its last kept entry.
 		expect(
-			(await headerOf(reset.manager.createBranchedSession("u1", { trigger: "rewind" })))?.inheritedThroughEntryId,
+			(await headerOf(await reset.manager.createBranchedSession("u1", { trigger: "rewind" })))
+				?.inheritedThroughEntryId,
 		).toBe("u1");
 		await Promise.all([plain.manager.close(), reset.manager.close(), copy.manager.close()]);
 	});
@@ -460,11 +464,11 @@ describe("SessionManager.forkFrom", () => {
 		expect((await headerOf(whole.manager.getSessionFile()))?.forkBaseline).toEqual({ own: 3, subagents: 0.5 });
 
 		const branch = await fork(source, "branch");
-		branch.manager.createBranchedSession("a1", { trigger: "rewind", subagentTree: { cost: 0 } });
+		await branch.manager.createBranchedSession("a1", { trigger: "rewind", subagentTree: { cost: 0 } });
 		expect(branch.manager.getForkBaseline()).toEqual({ own: 1, subagents: 0 });
 		// A fork of what spent nothing records none, so a free session's cost segment stays hidden.
 		const free = await fork(source, "free");
-		free.manager.createBranchedSession("u1", { trigger: "rewind", subagentTree: { cost: 0 } });
+		await free.manager.createBranchedSession("u1", { trigger: "rewind", subagentTree: { cost: 0 } });
 		expect(free.manager.getForkBaseline()).toBeUndefined();
 		// Forks the user did not make (a plain copy) record none.
 		const plain = await fork(source, "plain");
@@ -493,7 +497,7 @@ describe("SessionManager.forkFrom", () => {
 		expect((await headerOf(copy.file))?.inheritedThroughEntryId).toBe("a1");
 		// A branch ending before the boundary drops it; the header marker must carry the prefix instead.
 		const branched = await open();
-		const branchedFile = branched.createBranchedSession("u1", { trigger: "rewind" });
+		const branchedFile = await branched.createBranchedSession("u1", { trigger: "rewind" });
 		expect(path.dirname(branchedFile!)).toBe(source.sessionDir);
 		expect((await headerOf(branchedFile))?.inheritedThroughEntryId).toBe("u1");
 		const forked = await open();
@@ -534,7 +538,7 @@ describe("SessionManager.forkFrom", () => {
 				type: "message",
 				message: { role: "custom", customType: "legacy" },
 			});
-			forked.branch("user");
+			await forked.branch("user");
 			forked.appendMessage({ role: "user", content: "fork-only continuation", timestamp: 3 });
 			expect(forked.buildSessionContext().messages).toMatchObject([
 				{ role: "user", content: "source" },

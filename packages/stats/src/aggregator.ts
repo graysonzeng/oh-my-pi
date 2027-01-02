@@ -462,6 +462,7 @@ async function syncAllSessionsLocked(
 			result.toolResults.length +
 			result.toolApprovals.length +
 			result.snapcompactCompactions.length +
+			result.compactions.length +
 			spotlightRowCount(result.spotlight);
 		if (pending.length >= SYNC_BATCH_FILES || pendingRows >= SYNC_BATCH_ROWS) flush();
 	};

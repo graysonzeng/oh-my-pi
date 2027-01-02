@@ -186,6 +186,7 @@ fn preview_section(
 			clipboard,
 			store,
 			None,
+			0,
 		)?;
 		result.op = Some(if matches!(parsed.file_op, Some(FileOp::Rem)) {
 			EngineFileOp::Delete

@@ -48,13 +48,14 @@ import {
 import writeDescription from "../prompts/tools/write.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
 import { shortenPath } from "../utils/render-utils";
+import { assertWorkflowPathAllowed } from "../workflow/tool-policy";
 import { routeWriteThroughBridge, shouldRouteWriteThroughBridge } from "./acp-bridge";
 import { truncateForPrompt } from "./approval";
 import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "./earlier-calls";
 import { approvalTargetKey } from "./approval-targets";
+import { getConflictHistory, parseConflictUri, recoverConflictUriPrefix } from "./conflict-detect";
 import { assertEditableFile } from "./auto-generated-guard";
 import { splitPathAndSel } from "@oh-my-pi/pi-utils";
-import { recoverConflictUriPrefix } from "./conflict-detect";
 import type { WriteToolDetails } from "./details/write";
 import { docTopicsReadable } from "./doc-topics";
 import { isReadTruncationNotice } from "./hashline-format";
@@ -88,6 +89,16 @@ const CHANGED_ON_DISK_NOTE =
 const URI_LIKE_WRITE_PATH_RE = /^([a-z][a-z0-9+.-]*):\/{1,2}(.*)$/i;
 /** Bytes read per step while looking for a first line break past the binary sniff window. */
 const LINE_BREAK_SCAN_BYTES = 64 * 1024;
+
+/** Device name for a workflow catalog allowlist check. `undefined` when the path is not `xd://`. */
+function workflowXdDeviceName(path: string): string | undefined {
+	if (!path.toLowerCase().startsWith("xd://")) return undefined;
+	const rest = path.slice("xd://".length).replace(/^\/+/, "");
+	const tools = /^tools\/([^/?#]+)/.exec(rest);
+	if (tools?.[1]) return tools[1];
+	const name = rest.split(/[/?#]/)[0];
+	return name || undefined;
+}
 
 /** Reject an unknown `scheme://` target (issue #6123) instead of creating a literal file by that name. */
 function assertWriteTargetAddressable(target: string, router: InternalUrlRouter): void {
@@ -125,8 +136,12 @@ async function assertNotEmptySelectorWrite(
  * Fail closed when a missing local target is a mis-dispatched read expression: a `;`-joined selector
  * list (issue #6809, any content) or an empty selector write. An existing or `"unknown"` path passes.
  */
-async function assertNotReadSelectorMisfire(target: string, content: string, cwd: string): Promise<void> {
-	const isMissing = async () => (await probeLiteralPathExists(target, cwd)) === "missing";
+async function assertNotReadSelectorMisfire(
+	target: string,
+	content: string,
+	cwd: string,
+	isMissing: () => boolean | Promise<boolean> = async () => (await probeLiteralPathExists(target, cwd)) === "missing",
+): Promise<void> {
 	const segments = target.split(";").map(segment => segment.trim());
 	const selectorList =
 		segments.length > 1 && segments.every(s => s.length > 0 && splitPathAndSel(s).sel !== undefined);
@@ -535,7 +550,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				}
 				const writeTarget = `${resolved.archivePath}:${archiveSubPath}`;
 				const existing = entries.get(archiveSubPath);
-				await assertNotEmptySelectorWrite(writeTarget, content, () => existing === undefined);
+				await assertNotReadSelectorMisfire(writeTarget, content, this.session.cwd, () => existing === undefined);
 				await assertCompleteReadProjection(writeTarget, rawContent, content, async () =>
 					existing instanceof Uint8Array ? (decodeUtf8Text(existing) ?? undefined) : undefined,
 				);
@@ -640,6 +655,27 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				content: [{ type: "text", text: `Writing ${byteLength} bytes to ${shortenPath(displayPath)}...` }],
 				details: resolvedPath ? { resolvedPath } : {},
 			});
+		const writePolicy = this.session.workflowWritePolicy;
+		if (writePolicy) {
+			const conflict = parseConflictUri(path);
+			if (conflict === null) {
+				assertWorkflowPathAllowed(path, writePolicy);
+			} else if (conflict.id === "*") {
+				for (const entry of getConflictHistory(this.session).entries()) {
+					assertWorkflowPathAllowed(entry.absolutePath, writePolicy);
+				}
+			} else {
+				const entry = getConflictHistory(this.session).get(conflict.id);
+				if (entry) assertWorkflowPathAllowed(entry.absolutePath, writePolicy);
+			}
+		}
+		const presentationAllow = this.session.workflowToolOptimization?.presentationAllowedTools;
+		if (presentationAllow) {
+			const xdName = workflowXdDeviceName(path);
+			if (xdName && !presentationAllow.includes(xdName)) {
+				throw new ToolError(`Tool "${xdName}" is outside the role allowlist; catalog expand/dispatch refused.`);
+			}
+		}
 		return untilAborted(signal, async () => {
 			// Text payloads lose hashline display prefixes copied from read output; verbatim payloads
 			// (messages, stdin, setting values, conflict directives) reach their handler as written.

@@ -49,7 +49,8 @@ import { renderError, ToolAbortError } from "./tool-errors";
  * bash interceptor rules, and `web_search` is invoked directly by most models,
  * so hiding it behind a shell command makes it unreachable in practice
  * (issue #5973). `yield` terminates structured subagent runs and must stay
- * directly callable.
+ * directly callable, and `consult` is named in the system prompt as a mid-turn
+ * oneshot.
  */
 export const TOOL_COMMAND_KEEP_TOP_LEVEL: Record<string, true> = {
 	todo: true,
@@ -57,6 +58,7 @@ export const TOOL_COMMAND_KEEP_TOP_LEVEL: Record<string, true> = {
 	ask: true,
 	grep: true,
 	web_search: true,
+	consult: true,
 };
 
 /**

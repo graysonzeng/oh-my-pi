@@ -75,19 +75,19 @@ describe("skillful setting and /skillful session toggle", () => {
 	it("lists skills in the system prompt by default and omits them when skillful is false", async () => {
 		const listed = await createSession();
 		expect(listed.skills.some(skill => skill.name === "test-skill")).toBe(true);
-		expect(promptText(listed)).toContain("- test-skill:");
+		expect(promptText(listed)).toContain("- `skill://test-skill`:");
 		const unlisted = await createSession({ skillful: false });
 		expect(unlisted.skills.some(skill => skill.name === "test-skill")).toBe(true);
-		expect(promptText(unlisted)).not.toContain("- test-skill:");
+		expect(promptText(unlisted)).not.toContain("- `skill://test-skill`:");
 	});
 
 	it("rebuilds the system prompt when toggled on an empty transcript", async () => {
 		const s = await createSession({ skillful: false });
 		expect(await s.toggleSkillful()).toBe(true);
 		expect(cfgSkillful.get(s.settings)).toBe(true);
-		expect(promptText(s)).toContain("- test-skill:");
+		expect(promptText(s)).toContain("- `skill://test-skill`:");
 		expect(await s.toggleSkillful()).toBe(false);
-		expect(promptText(s)).not.toContain("- test-skill:");
+		expect(promptText(s)).not.toContain("- `skill://test-skill`:");
 	});
 
 	it("appends one hidden notice instead of rewriting the prompt when enabled mid-session", async () => {
@@ -129,10 +129,10 @@ describe("skillful setting and /skillful session toggle", () => {
 	it("drops an extension-hidden skill from the listing but keeps it loadable (#21279)", async () => {
 		const s = await createSession();
 		await s.setSkillHidden("test-skill", true);
-		expect(promptText(s)).not.toContain("- test-skill:");
+		expect(promptText(s)).not.toContain("- `skill://test-skill`:");
 		expect(s.skills.some(skill => skill.name === "test-skill")).toBe(true);
 		await s.setSkillHidden("test-skill", false);
-		expect(promptText(s)).toContain("- test-skill:");
+		expect(promptText(s)).toContain("- `skill://test-skill`:");
 	});
 
 	it("keeps an extension-hidden skill out of the mid-session skillful notice (#21279)", async () => {

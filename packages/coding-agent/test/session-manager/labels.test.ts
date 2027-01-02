@@ -31,10 +31,20 @@ describe("SessionManager labels", () => {
 		expect(session.buildSessionContext().messages).toHaveLength(3);
 	});
 
-	it("createBranchedSession keeps only labels on the branch path", () => {
+	it("labels are preserved in createBranchedSession", async () => {
+		const { session, ids } = threeMessages();
+		session.appendLabelChange(ids[0], "important");
+		session.appendLabelChange(ids[1], "also-important");
+		await session.createBranchedSession(ids[1]);
+		expect(session.getLabel(ids[0])).toBe("important");
+		expect(session.getLabel(ids[1])).toBe("also-important");
+		expect(session.getEntries().filter(e => e.type === "label")).toHaveLength(2);
+	});
+
+	it("createBranchedSession keeps only labels on the branch path", async () => {
 		const { session, ids } = threeMessages();
 		for (const [i, id] of ids.entries()) session.appendLabelChange(id, `l${i}`);
-		session.createBranchedSession(ids[1]);
+		await session.createBranchedSession(ids[1]);
 		expect(ids.map(id => session.getLabel(id))).toEqual(["l0", "l1", undefined]);
 	});
 

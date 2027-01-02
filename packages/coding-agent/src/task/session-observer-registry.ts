@@ -29,6 +29,9 @@ export interface SubagentProgressPayload {
 /** How a subagent run ended, as its settled lifecycle frame reports it. */
 export type SubagentRunEnd = "completed" | "failed" | "aborted";
 
+/** Terminal completion provenance for a subagent run. Distinct from lifecycle `status`. */
+export type SubagentCompletionKind = "completed" | "budget_stop" | "timeout" | "hard_abort";
+
 /** Payload emitted on TASK_SUBAGENT_LIFECYCLE_CHANNEL */
 export interface SubagentLifecyclePayload {
 	id: string;
@@ -36,6 +39,8 @@ export interface SubagentLifecyclePayload {
 	agentSource: AgentSource;
 	description?: string;
 	status: "started" | SubagentRunEnd;
+	/** Required on terminal status (completed/failed/aborted); omit on `started`. */
+	completionKind?: SubagentCompletionKind;
 	sessionFile?: string;
 	parentToolCallId?: string;
 	index: number;
@@ -60,6 +65,8 @@ export interface ObservableSession {
 	agent?: string;
 	description?: string;
 	status: "active" | "completed" | "failed" | "aborted";
+	/** Terminal provenance; omit while `status` is `active`. */
+	completionKind?: SubagentCompletionKind;
 	sessionFile?: string;
 	parentToolCallId?: string;
 	/**
@@ -266,6 +273,8 @@ export class SessionObserverRegistry {
 							if (payload.status === "started") existing.progressAt = undefined;
 							// An ended run lets go of its run data.
 							else if (existing.progress) existing.progress = endedProgress(existing.progress);
+							if (payload.completionKind) existing.completionKind = payload.completionKind;
+							else if (status === "active") existing.completionKind = undefined;
 						} else {
 							this.#sessions.set(payload.id, {
 								id: payload.id,
@@ -274,6 +283,7 @@ export class SessionObserverRegistry {
 								agent: payload.agent,
 								description: payload.description,
 								status,
+								completionKind: payload.completionKind,
 								sessionFile: payload.sessionFile,
 								parentToolCallId: payload.parentToolCallId,
 								detached: payload.detached,

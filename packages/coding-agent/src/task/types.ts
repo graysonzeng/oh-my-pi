@@ -1,12 +1,69 @@
 import type { AgentSource } from "./task-details";
+export type { AgentProgress, SingleResult, TaskParams } from "./task-details";
+export type { SubagentRequestPhase, SubagentToolPhase } from "./review-performance";
 export { TASK_SUBAGENT_PROGRESS_CHANNEL, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "./session-observer-registry";
-export type { SubagentProgressPayload, SubagentLifecyclePayload, SubagentRunEnd } from "./session-observer-registry";
+export type {
+	SubagentCompletionKind,
+	SubagentLifecyclePayload,
+	SubagentProgressPayload,
+	SubagentRunEnd,
+} from "./session-observer-registry";
 import { type BaseType, type FluentType, type } from "@oh-my-pi/omptype";
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 
 import type { ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { AgentSessionEvent } from "../session/agent-session";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { SubagentCompletionKind } from "./session-observer-registry";
+import type { ChildDeliveryEvidenceV1, ParentIntegrateDecision } from "./child-delivery-evidence";
+import type { SubagentReviewMetrics } from "./review-performance";
+
+/** Live activity of a subagent, evidenced by real execution events observed by the run monitor. */
+export type AgentActivityPhase = "working" | "model" | "thinking" | "responding" | "tool";
+
+declare module "./task-details" {
+	interface TaskItem {
+		/** Request a code-review shadow cohort (`code`) or force it off. */
+		shadowReview?: "code" | "off";
+	}
+	interface TaskParams {
+		/** Request a code-review shadow cohort (`code`) or force it off. */
+		shadowReview?: "code" | "off";
+	}
+	interface AgentProgress {
+		/** Originating parent `task` tool call id. */
+		taskToolCallId?: string;
+		activityPhase?: AgentActivityPhase;
+		lastActivityAtMs?: number;
+		reviewMetrics?: SubagentReviewMetrics;
+	}
+	interface SingleResult {
+		/** Number of tool calls executed across the run when counted; omit when unknown. */
+		toolCalls?: number;
+		/**
+		 * Terminal provenance. Successful 1.5× forced-yield is `budget_stop` even when
+		 * `status`/`exitCode` still look completed. Timeout and grace budget abort
+		 * outrank a still-true `budgetStopRequested`.
+		 */
+		completionKind?: SubagentCompletionKind;
+		reviewMetrics?: SubagentReviewMetrics;
+		/**
+		 * Child→parent delivery evidence packet when extracted from structured
+		 * yield / fence. Undefined when the child did not produce one.
+		 */
+		deliveryEvidence?: ChildDeliveryEvidenceV1;
+		/**
+		 * Parent integrate classifier decision for this child result. Set by
+		 * `runStructuredSubagent` from the packet alone (freshness unchecked —
+		 * settle never stamps `integrate`). Callers with contract/workspace
+		 * inputs should re-classify via `classifyChildResultForParentIntegrate`.
+		 */
+		parentIntegrateDecision?: ParentIntegrateDecision;
+		/** Provider turns observed by the executor. Not the maxRequests unit. */
+		providerRequests?: number;
+	}
+}
 
 const parseNumber = (value: string | undefined, defaultValue: number): number => {
 	if (value) {
@@ -37,8 +94,9 @@ export interface SubagentEventPayload {
 
 // Keep this explicit: ArkType serializes `unknown` as a boolean subschema, which llama.cpp grammars reject.
 const outputSchemaInputSchema = type("object | boolean | string | null");
-// Coarse per-spawn thinking effort; must stay in sync with TASK_EFFORTS in ../thinking.
-const effortRule = '"lo" | "med" | "hi"' as const;
+const effortRule = type("string").describe(
+	'Thinking effort: "minimal", "low", "medium", "high", "xhigh", or "max". Omitted or unrecognized values default to "high".',
+);
 
 /**
  * Keep a batch item's `model` key through undeclared-key deletion: argument
@@ -66,6 +124,7 @@ export const taskItemSchema = type({
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
 	"wake?": '"each" | "all"',
+	"shadowReview?": '"code" | "off"',
 	"+": "delete",
 });
 const taskItemSchemaIsolated = type({
@@ -78,6 +137,7 @@ const taskItemSchemaIsolated = type({
 	"tools?": "string[]",
 	"isolated?": "boolean",
 	"wake?": '"each" | "all"',
+	"shadowReview?": '"code" | "off"',
 	"+": "delete",
 });
 
@@ -90,6 +150,7 @@ export const taskSchema = type({
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
 	"isolated?": "boolean",
+	"shadowReview?": '"code" | "off"',
 	"+": "delete",
 });
 const taskSchemaNoIsolation = type({
@@ -100,6 +161,7 @@ const taskSchemaNoIsolation = type({
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
+	"shadowReview?": '"code" | "off"',
 	"+": "delete",
 });
 function guardBatchAgent(schema: BaseType): BaseType {
@@ -183,6 +245,7 @@ function createTaskSchema(options: {
 				...gatedFields,
 				"isolated?": "boolean",
 				"wake?": '"each" | "all"',
+				"shadowReview?": '"code" | "off"',
 				"+": "delete",
 			});
 			return guardBatchAgent(
@@ -204,6 +267,7 @@ function createTaskSchema(options: {
 			...toolsField,
 			...gatedFields,
 			"wake?": '"each" | "all"',
+			"shadowReview?": '"code" | "off"',
 			"+": "delete",
 		});
 		return guardBatchAgent(
@@ -226,6 +290,7 @@ function createTaskSchema(options: {
 			...toolsField,
 			...gatedFields,
 			"isolated?": "boolean",
+			"shadowReview?": '"code" | "off"',
 			"+": "delete",
 		});
 	}
@@ -238,6 +303,7 @@ function createTaskSchema(options: {
 		...schemaFields,
 		...toolsField,
 		...gatedFields,
+		"shadowReview?": '"code" | "off"',
 		"+": "delete",
 	});
 }
@@ -308,6 +374,8 @@ export interface AgentDefinition {
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Service tier the user tagged on a model mention (`^model:fast`); outranks `task.agentServiceTierOverrides`. */
 	serviceTier?: ServiceTierInheritSettingValue;
+	/** Maximum provider reasoning effort this agent may use, including caller overrides and fallback models. */
+	maxEffort?: Effort;
 	output?: unknown;
 	blocking?: boolean;
 	/** `true` = task spawns keep this agent's `output` schema, and with it the `yield` tool, even when `task.structured` is off. */
@@ -322,8 +390,12 @@ export interface AgentDefinition {
 	readSummarize?: boolean;
 	/** When `false`, spawned sessions get no memory recall, memory tools, or autolearn, so they neither read nor write the memory bank. */
 	memory?: boolean;
+	/** When `false`, the spawned session does not apply model-family tool-output truncation. */
+	outputTruncation?: boolean;
 	/** Prewalk hand-off for the spawned session: `true` = switch to the default prewalk target at the first edit/write, string = custom target model pattern. */
 	prewalk?: boolean | string;
+	/** Opt-in code-review shadow cohort. Only `"code"` is recognized. */
+	shadowReview?: "code";
 	/** Advisor for spawned sessions of this agent: `true` = advise with the default advisor-role model, string = advise with that model pattern (optional `:level` suffix). Absent/`false` = no advisor. */
 	advisor?: boolean | string;
 	source: AgentSource;

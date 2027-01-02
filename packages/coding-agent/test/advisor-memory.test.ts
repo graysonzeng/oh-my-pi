@@ -34,6 +34,7 @@ async function startAdvised(backend: string, inMemory = false) {
 		"compaction.enabled": false,
 		"memory.backend": backend,
 		"mnemopi.noEmbeddings": true,
+		"advisor.allowSameModel": true,
 		"mnemopi.llmMode": "none",
 		"mnemopi.autoRecall": false,
 		"mnemopi.autoRetain": false,

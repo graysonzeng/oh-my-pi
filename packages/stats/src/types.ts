@@ -290,6 +290,30 @@ export interface SnapcompactCompactionStats {
 	tokensAfter: number;
 }
 
+/** One compaction entry of any recorded method: the context size measured before and after it. */
+export interface CompactionStats {
+	sessionFile: string;
+	/** Compaction entry ID */
+	entryId: string;
+	/** Folder/project path (extracted from session filename) */
+	folder: string;
+	/** Compaction timestamp (Unix ms) */
+	timestamp: number;
+	/** Compaction method (e.g. `handoff`, `structured`, `remote`, `snapcompact`) */
+	method: string;
+	tokensBefore: number;
+	tokensAfter: number;
+}
+
+/** Aggregated compaction statistics grouped by compaction method. */
+export interface CompactionMethodStats {
+	method: string;
+	count: number;
+	totalTokensBefore: number;
+	totalTokensAfter: number;
+	savedTokens: number;
+}
+
 /**
  * Tool approval prompt lifecycle extracted from `tool_approval_requested` and
  * `tool_approval_resolved` custom journal entries. Request and resolution can

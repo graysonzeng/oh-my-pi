@@ -1,4 +1,6 @@
-import type { AssistantMessage, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
+
+type ReplayOwner = Pick<Model, "provider" | "id" | "api">;
 
 /**
  * Model-facing text of a tool call the provider stream ended before it could run.
@@ -24,6 +26,33 @@ function isProviderErrorPlaceholder(message: ToolResultMessage): boolean {
 }
 
 /**
+ * Build a provider-only view of a foreign assistant turn.
+ *
+ * Provider-native reasoning state stays on the persisted message SSOT. A model/API
+ * switch receives only portable visible content and generic tool calls; switching
+ * back to the exact owner reuses the untouched original message.
+ */
+function withoutForeignOpaqueState(message: AssistantMessage): AssistantMessage {
+	const content: AssistantMessage["content"] = [];
+	for (const block of message.content) {
+		if (block.type === "thinking" || block.type === "redactedThinking" || block.type === "fallback") continue;
+		if (block.type === "text" && block.textSignature !== undefined) {
+			const { textSignature: _, ...portable } = block;
+			content.push(portable);
+			continue;
+		}
+		if (block.type === "toolCall") {
+			const { thoughtSignature: _, rawBlock: _rawBlock, customWireName: _customWireName, ...portable } = block;
+			content.push(portable);
+			continue;
+		}
+		content.push(block);
+	}
+	const { providerPayload: _, responseId: _responseId, ...portable } = message;
+	return { ...portable, content };
+}
+
+/**
  * The provider replay form of one converted message, or `undefined` when it is
  * not replayed. API-level refusals are dropped. A provider-error placeholder
  * keeps its "not executed" fact but loses the provider's error text: replaying a
@@ -37,12 +66,25 @@ export function toProviderReplayMessage(message: Message): Message | undefined {
 	return { ...message, content: [{ type: "text", text: PROVIDER_ERROR_NOT_EXECUTED_TEXT }] };
 }
 
-/** Applies {@link toProviderReplayMessage} to live provider replay. */
-export function filterProviderReplayMessages(messages: readonly Message[]): Message[] {
+/**
+ * Remove terminal refusals, sanitize provider-error placeholders, and enforce
+ * exact provider/model/API ownership for opaque replay state. Omitting `owner`
+ * preserves the legacy refusal/placeholder filter.
+ */
+export function filterProviderReplayMessages(messages: readonly Message[], owner?: ReplayOwner): Message[] {
 	const replayed: Message[] = [];
 	for (const message of messages) {
 		const replay = toProviderReplayMessage(message);
-		if (replay) replayed.push(replay);
+		if (!replay) continue;
+		if (
+			replay.role === "assistant" &&
+			owner &&
+			(replay.provider !== owner.provider || replay.model !== owner.id || replay.api !== owner.api)
+		) {
+			replayed.push(withoutForeignOpaqueState(replay));
+			continue;
+		}
+		replayed.push(replay);
 	}
 	return replayed;
 }

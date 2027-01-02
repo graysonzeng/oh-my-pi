@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgAdvisorAllowSameModel } from "@oh-my-pi/pi-coding-agent/config/workflow-settings";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
 import { cfgDisabledExtensionList } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -37,6 +38,7 @@ describe("context-file prompt refresh", () => {
 		await Bun.write(kit.dir.join("AGENTS.md"), INITIAL_CONTEXT);
 		const settings = Settings.isolated({});
 		cfgAdvisorEnabled.set(settings, true);
+		cfgAdvisorAllowSameModel.set(settings, true);
 		settings.setModelRole("advisor", "openai/gpt-4o-mini");
 		const session = await start(settings);
 		const advisorPrompt = () => session.getAdvisorAgent()?.state.systemPrompt.join("\n") ?? "";

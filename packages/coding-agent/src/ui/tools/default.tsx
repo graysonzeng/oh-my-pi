@@ -8,6 +8,7 @@
  * args (`term.args`, set by the tool block) when expanded.
  */
 import type { TspTone } from "@oh-my-pi/pi-wire";
+import { classifyToolPresentation } from "../../presentation/tool-status";
 import { argsSummaryChars } from "./args";
 import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 
@@ -46,8 +47,10 @@ export function resultText(result: ToolResult): string {
 /** A generic card's result chrome (`head`, `tone`, `term`) without reading content or allocating `body`. */
 export function defaultResultChrome(result: ToolResult, state: ToolViewState, args?: unknown): ToolView {
 	const details = (result.details ?? undefined) as DefaultDetails | undefined;
-	const skipped = details?.skipped === true || details?.source === "interrupt_skipped";
-	const tone: TspTone | undefined = skipped ? "info" : result.isError ? "error" : undefined;
+	const presentation = classifyToolPresentation(result);
+	const skipped = presentation === "skipped" || details?.skipped === true || details?.source === "interrupt_skipped";
+	const failed = presentation === "failed" || presentation === "aborted";
+	const tone: TspTone | undefined = skipped ? "info" : failed ? "error" : undefined;
 	return {
 		head: defaultHead(args, state),
 		...(tone ? { tone } : {}),

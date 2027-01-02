@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { GoalTool, type GoalToolInput } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
@@ -38,7 +39,13 @@ function createToolHarness(initialState?: GoalModeState) {
 		sendHiddenMessage: async () => {},
 		now: () => 0,
 	});
-	const tool = new GoalTool({ getGoalRuntime: () => runtime, getGoalModeState: getState } as ToolSession);
+	const tool = new GoalTool({
+		settings: Settings.isolated({ "goal.hostGate.enabled": true }),
+		getGoalRuntime: () => runtime,
+		getGoalModeState: getState,
+		snapshotConsultContext: () => ({ systemPrompt: [], messages: [] }),
+		getTodoPhases: () => [],
+	} as unknown as ToolSession);
 	return { tool, runtime, getState };
 }
 
@@ -56,25 +63,21 @@ describe("GoalTool", () => {
 		expect(h.getState()).toMatchObject({ enabled: true, goal: { objective: "Create route" } });
 	});
 
-	it("completes with the budget report and flips state to exiting with enabled cleared (fix #1)", async () => {
+	it("keeps the goal active when op=complete fails the host gate", async () => {
 		const h = createToolHarness(
 			goalState({ objective: "Complete route", tokensUsed: 7, timeUsedSeconds: 3, tokenBudget: 10 }),
 		);
-		const report =
-			"Goal achieved. Report final budget usage to the user: tokens used: 7 of 10; time used: 3 seconds.";
 
-		const completed = await h.tool.execute("call", { op: "complete" });
+		const nominated = await h.tool.execute("call", { op: "complete" });
 
-		expect(completed.details).toMatchObject({ op: "complete", remainingTokens: 3, completionBudgetReport: report });
-		expect(completed.content[0]).toEqual({
-			type: "text",
-			text: `Goal: Complete route\nStatus: complete\nTokens: 7 used / 10 budget\nRemaining tokens: 3\n\n${report}`,
-		});
+		expect(nominated.details).toMatchObject({ op: "complete", gate: "continue", goal: { status: "active" } });
+		expect(String(nominated.content[0] && "text" in nominated.content[0] ? nominated.content[0].text : "")).toContain(
+			"Host gate: continue",
+		);
 		expect(h.getState()).toMatchObject({
-			enabled: false,
-			mode: "exiting",
-			reason: "completed",
-			goal: { status: "complete" },
+			enabled: true,
+			mode: "active",
+			goal: { status: "active", hostGate: { pendingVerification: false, lastDecision: "continue" } },
 		});
 	});
 
@@ -106,10 +109,10 @@ describe("GoalTool", () => {
 
 	it.each<[string, GoalModeState, GoalToolInput, Goal["status"], Partial<GoalModeState> | undefined, boolean | null]>([
 		[
-			"complete finishes a paused goal",
+			"complete nominates a paused goal without completing it",
 			goalState({ status: "paused" }),
 			{ op: "complete" },
-			"complete",
+			"paused",
 			{ enabled: false },
 			null,
 		],

@@ -13,6 +13,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { withEnv } from "./helpers/Ucodingagen4";
 
 /** Kit whose sessions discover rules from disk (`rules` left unset). */
 const newKit = () => new LeanSessionKit("pi-rules-reload-", { keys: ["openai"] });
@@ -55,6 +56,69 @@ describe("AgentSession sticky RULES.md reload on session reset", () => {
 		expect(await session[reset]()).toBeTruthy();
 		expect(session.systemPrompt.join("\n")).toContain("UPDATED_STICKY");
 		expect(session.systemPrompt.join("\n")).not.toContain("ORIGINAL_STICKY");
+	});
+});
+
+it("OMP_NO_USER_AGENTS keeps project context and sticky user rules on startup and reload", async () => {
+	await using kit = newKit();
+	const agentDir = kit.dir.join("user");
+	using _agentDir = redirectAgentDir(agentDir);
+	await Bun.write(path.join(agentDir, "AGENTS.md"), "USER_GUIDE");
+	await Bun.write(path.join(agentDir, "RULES.md"), "USER_STICKY");
+	await Bun.write(kit.dir.join("AGENTS.md"), "PROJECT_GUIDE");
+	await Bun.write(kit.dir.join("extra", ".omp", "AGENTS.md"), "EXTRA_GUIDE");
+	await withEnv({ OMP_NO_USER_AGENTS: "1" }, async () => {
+		const session = await kit.start({
+			agentDir,
+			contextFiles: undefined,
+			additionalDirectories: [kit.dir.join("extra")],
+		});
+		const check = (project: string) => {
+			const prompt = session.systemPrompt.join("\n");
+			expect(prompt).not.toContain("USER_GUIDE");
+			expect(prompt).toContain("USER_STICKY");
+			expect(prompt).toContain(project);
+			expect(prompt).toContain("EXTRA_GUIDE");
+		};
+		check("PROJECT_GUIDE");
+		await Bun.write(kit.dir.join("AGENTS.md"), "UPDATED_GUIDE");
+		await session.resetSessionContext();
+		check("UPDATED_GUIDE");
+	});
+});
+
+it("keeps user AGENTS.md when OMP_NO_USER_AGENTS is unset or zero", async () => {
+	await using kit = newKit();
+	const agentDir = kit.dir.join("user");
+	using _agentDir = redirectAgentDir(agentDir);
+	await Bun.write(path.join(agentDir, "AGENTS.md"), "USER_GUIDE");
+	for (const value of [undefined, "0"]) {
+		await withEnv({ OMP_NO_USER_AGENTS: value }, async () => {
+			const session = await kit.start({ agentDir, contextFiles: undefined });
+			expect(session.systemPrompt.join("\n")).toContain("USER_GUIDE");
+		});
+	}
+});
+
+it("filters supplied user AGENTS.md through an agent directory alias without dropping project files", async () => {
+	await using kit = newKit();
+	const user = kit.dir.join("user");
+	const alias = kit.dir.join("alias");
+	await fs.mkdir(user);
+	await fs.symlink(user, alias, "junction");
+	await withEnv({ OMP_NO_USER_AGENTS: "true" }, async () => {
+		const session = await kit.start({
+			agentDir: alias + path.sep,
+			contextFiles: [
+				{ path: path.join(user, "AGENTS.md"), content: "USER_GUIDE" },
+				{ path: kit.dir.join("AGENTS.md"), content: "PROJECT_GUIDE" },
+				{ path: kit.dir.join("CLAUDE.md"), content: "PROJECT_CLAUDE" },
+			],
+		});
+		const prompt = session.systemPrompt.join("\n");
+		expect(prompt).not.toContain("USER_GUIDE");
+		expect(prompt).toContain("PROJECT_GUIDE");
+		expect(prompt).toContain("PROJECT_CLAUDE");
 	});
 });
 

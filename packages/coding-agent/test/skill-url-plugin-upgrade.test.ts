@@ -252,7 +252,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		const child = await startSession({
 			skills: parent.skills.map(entry => (entry.name === SKILL ? { ...entry, hide: true } : entry)),
 		});
-		const listing = `- ${SKILL}: `;
+		const listing = `- \`skill://${SKILL}\`: `;
 		expect(parent.systemPrompt.join("\n")).toContain(listing);
 		expect(child.systemPrompt.join("\n")).not.toContain(listing);
 

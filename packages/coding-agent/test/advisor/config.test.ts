@@ -110,6 +110,12 @@ describe("discoverAdvisorConfigs", () => {
 		expect(advisors.at(-1)?.syncBacklog).toBe("3");
 	});
 
+	it("drops consult from advisor-granted tools", async () => {
+		await writeYaml("advisors:", "  - name: Shadow", "    tools: [read, consult, grep]");
+		const { advisors } = await discover();
+		expect(advisors[0]?.tools).toEqual(["read", "grep"]);
+	});
+
 	it.each([
 		["malformed YAML", "advisors: [unclosed bracket", "failed to parse YAML"],
 		["a non-list advisors field", "advisors: not-an-array", "advisors must be a list"],

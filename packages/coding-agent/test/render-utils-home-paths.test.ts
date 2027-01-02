@@ -21,6 +21,20 @@ describe("shortenEmbeddedPaths", () => {
 			'open ~/x.ts or "~/y"',
 		);
 	});
+
+	it("shortens a home path when it is not the first token", () => {
+		expect(shortenEmbeddedPaths("cat /home/me/app/file.ts", "/home/me")).toBe("cat ~/app/file.ts");
+	});
+
+	it("shortens multiple home paths inside compact JSON args", () => {
+		expect(shortenEmbeddedPaths('{"a":"/home/me/one.ts","b":"/home/me/two.ts"}', "/home/me")).toBe(
+			'{"a":"~/one.ts","b":"~/two.ts"}',
+		);
+	});
+
+	it("keeps a Windows sibling directory sharing the home prefix", () => {
+		expect(shortenEmbeddedPaths("open C:\\Users\\Me2\\x.ts", "C:\\Users\\Me")).toBe("open C:\\Users\\Me2\\x.ts");
+	});
 });
 
 describe("HomeTextMemo", () => {

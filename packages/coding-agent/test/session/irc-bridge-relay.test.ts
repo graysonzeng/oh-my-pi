@@ -119,4 +119,54 @@ describe("IrcBridge with a streaming recipient", () => {
 			controller.dispose();
 		}
 	});
+
+	it("drains inbox messages in arrival order even when a quiet broadcast arrives after a peer aside", async () => {
+		const { bridge } = makeBridge(true);
+		await bridge.deliver({ id: "p1", from: "Peer", to: "Child", body: "first", ts: 3 });
+		await bridge.deliver({ id: "b3", from: "Main", to: "Child", body: "everyone: second", ts: 4, broadcast: true });
+		await bridge.deliver({ id: "p2", from: "Peer", to: "Child", body: "third", ts: 5 });
+
+		expect(bridge.drainInboxMessages("Child").map(msg => msg.id)).toEqual(["p1", "b3", "p2"]);
+	});
+
+	it("keeps a streaming parent progress note visible and queued without steering", async () => {
+		const { bridge, steered, observed } = makeBridge(true);
+		await bridge.deliver({ id: "prog-1", from: "Main", to: "Child", body: "halfway done", ts: 10, progress: true });
+
+		expect(steered).toHaveLength(0);
+		expect(bridge.hasInterrupts()).toBe(false);
+		expect(observed[0]).toMatchObject({
+			type: "irc_message",
+			message: { display: true, details: { id: "prog-1", progress: true } },
+		});
+		expect(bridge.drainPending().map(r => (r as CustomMessage).details)).toMatchObject([
+			{ id: "prog-1", progress: true },
+		]);
+	});
+
+	it("preserves arrival sequence across deferred wakes resumed alongside later asides", () => {
+		const { bridge } = makeBridge(true);
+		const wakeA: CustomMessage = {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "first wake",
+			display: false,
+			details: { id: "wake-a", from: "PeerA", message: "first wake" },
+			timestamp: 100,
+		};
+		const asideB: CustomMessage = {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "later aside",
+			display: false,
+			details: { id: "aside-b", from: "PeerB", message: "later aside" },
+			timestamp: 200,
+		};
+
+		bridge.queueDeferredWake([wakeA]);
+		bridge.queueAside([asideB]);
+		bridge.queueAside(bridge.drainDeferredWakes());
+
+		expect(bridge.drainInboxMessages("Child").map(msg => msg.id)).toEqual(["wake-a", "aside-b"]);
+	});
 });

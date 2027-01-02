@@ -32,13 +32,13 @@ describe("createAgentSession force-included tool activation", () => {
 		{
 			name: "activates checkpoint with an explicit rewind",
 			settings: { "checkpoint.enabled": true },
-			options: { toolNames: ["rewind"], requireYieldTool: true },
+			options: { toolNames: ["rewind"] },
 			active: ["checkpoint", "rewind"],
 		},
 		{
 			name: "activates rewind with an explicit checkpoint in a restricted session",
 			settings: { "checkpoint.enabled": true },
-			options: { toolNames: ["checkpoint"], requireYieldTool: true, restrictToolNames: true },
+			options: { toolNames: ["checkpoint"], restrictToolNames: true },
 			active: ["checkpoint", "rewind"],
 		},
 	])("$name", async ({ settings, options, active, inactive = [] }) => {

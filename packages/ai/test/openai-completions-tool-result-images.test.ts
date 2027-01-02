@@ -1,9 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import type { ImageContent, Message, Model, ToolCall } from "@oh-my-pi/pi-ai/types";
+import type { Context, ImageContent, Message, Model, TextContent, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { assistantMessage, completionsModel, genericCompat, gpt4oMini, toolResult } from "./helpers/tai8";
+import { ZERO_USAGE } from "./helpers/tai4";
 
 const vision: Model<"openai-completions"> = { ...gpt4oMini, input: ["text", "image"] };
 const png = (data = "ZmFrZQ=="): ImageContent => ({ type: "image", data, mimeType: "image/png" });
@@ -49,6 +50,49 @@ function expectImagesStripped(model: Model<"openai-completions">): void {
 }
 
 describe("openai-completions convertMessages", () => {
+	it("does not reattach archived images or text to the next provider request", () => {
+		const model = completionsModel({
+			id: "structured-wire-fixture",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			input: ["text", "image"],
+		});
+		const original = toolResult("tool-1", "Original image payload", {
+			toolName: "read",
+			content: [{ type: "text", text: "Original image payload" }, png()],
+		});
+		const context: Context = {
+			messages: [
+				{ role: "user", content: "Read the image", timestamp: 1 },
+				{
+					role: "assistant",
+					content: [{ type: "toolCall", id: "tool-1", name: "read", arguments: { path: "image.png" } }],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: ZERO_USAGE,
+					stopReason: "toolUse",
+					timestamp: 2,
+				},
+				{
+					...original,
+					content: [{ type: "text", text: "Omitted result; read entry original-1." }],
+					omittedOriginal: original.content.filter(
+						(block): block is TextContent | ImageContent => block.type === "text" || block.type === "image",
+					),
+				},
+			],
+		};
+
+		const messages = convertMessages(model, context, genericCompat);
+		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "tool"]);
+		expect(messages.at(-1)).toEqual({
+			role: "tool",
+			tool_call_id: "tool-1",
+			content: "Omitted result; read entry original-1.",
+		});
+	});
+
 	it("serializes Cerebras gemma image inputs as Chat Completions data URIs", () => {
 		const messages = convert(
 			imageModel("gemma-4-31b", "cerebras", "https://api.cerebras.ai/v1"),

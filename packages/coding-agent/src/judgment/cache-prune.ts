@@ -62,8 +62,8 @@ CREATE TEMP TABLE find_answer(id INTEGER PRIMARY KEY, target INTEGER NOT NULL)`)
 			db.run(`WITH duplicates AS MATERIALIZED (
  SELECT a.id,a.state,w.id AS winner FROM find_answer f CROSS JOIN judgment_answer a ON a.id=f.id AND a.question<>f.target
  CROSS JOIN judgment_answer w ON (w.state,w.model,w.question)=(a.state,a.model,f.target))
- UPDATE judgment_usage AS u SET results=(SELECT json_group_array(coalesce(d.winner,r.value) ORDER BY r.key)
- FROM json_each(u.results) r LEFT JOIN duplicates d ON d.id=r.value)
+ UPDATE judgment_usage AS u SET results=(SELECT json_group_array(val)
+ FROM (SELECT coalesce(d.winner,r.value) AS val FROM json_each(u.results) r LEFT JOIN duplicates d ON d.id=r.value ORDER BY r.key))
  WHERE u.state IN (SELECT state FROM duplicates) AND EXISTS (SELECT 1 FROM json_each(u.results) r JOIN duplicates d ON d.id=r.value);
  DELETE FROM judgment_answer WHERE id IN (SELECT f.id FROM find_answer f CROSS JOIN judgment_answer a ON a.id=f.id WHERE a.question<>f.target)`);
 		}

@@ -13,6 +13,11 @@ import { getBundledModels, getBundledProviders } from "../src/models";
  */
 const RUNTIME_ONLY_PROVIDERS = new Set([
 	// Hosted-search facades and routing-variant device peers.
+	// User-defined models.yml provider resolved by coding-agent/config/model-registry.ts.
+	"gateway",
+	// Legacy local-surface ids from providers/_local-surface.kdl (canonical catalog id is `lm-studio`).
+	"tiny",
+	"lmstudio",
 	"kimi-search",
 	"siliconflow",
 	"zai-search",

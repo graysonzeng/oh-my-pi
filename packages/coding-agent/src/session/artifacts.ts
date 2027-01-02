@@ -12,6 +12,19 @@ import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 
 /**
+ * Content identity issued only after a confirmed write.
+ * Callers reuse this instead of re-reading and re-hashing the same bytes.
+ */
+export interface ArtifactContentIdentity {
+	/** Numeric session id (`"0"`), not an `artifact://` URI. */
+	id: string;
+	/** sha256 hex of the bytes that were confirmed present. */
+	contentSha256: string;
+	/** UTF-8 byte length of those confirmed bytes. */
+	byteCount: number;
+}
+
+/**
  * Persist an artifact only when the filesystem confirms the complete payload is
  * readable, then swap it into place atomically.
  *
@@ -170,10 +183,34 @@ export class ArtifactManager implements ArtifactManagerApi {
 
 	/** Save content as a new spill and return its id. */
 	async save(content: string): Promise<string> {
+		const saved = await this.saveWithIdentity(content);
+		return saved.id;
+	}
+
+	/**
+	 * Save content as a new spill and return a reusable content identity so
+	 * callers need not re-read + re-hash immediately after a successful write.
+	 *
+	 * Identity is issued only after `writeArtifact` confirms the UTF-8 byte count.
+	 * That write already checks staged size and readability before rename. The
+	 * returned hash is of those confirmed bytes; a second full-file read is not
+	 * required to trust the identity. A short or failed write throws and yields none.
+	 */
+	async saveWithIdentity(content: string): Promise<ArtifactContentIdentity> {
 		using _writer = this.projectMoveWriter.enter();
-		const { id, path } = await this.allocatePath();
-		await writeArtifact(path, content);
-		return id;
+		const { id, path: filePath } = await this.allocatePath();
+		try {
+			const byteCount = await writeArtifact(filePath, content);
+			const expected = Buffer.byteLength(content, "utf-8");
+			if (byteCount !== expected) {
+				throw new Error(`Artifact identity refused: wrote ${byteCount} of ${expected} bytes`);
+			}
+			const contentSha256 = new Bun.CryptoHasher("sha256").update(content).digest("hex");
+			return { id, contentSha256, byteCount };
+		} catch (err) {
+			await fs.rm(filePath, { force: true }).catch(() => {});
+			throw err;
+		}
 	}
 
 	async exists(id: string): Promise<boolean> {

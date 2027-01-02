@@ -36,6 +36,14 @@ export interface Args extends TableFlagFields {
 	maxCost?: number;
 	thinking?: ConfiguredThinkingLevel;
 	serviceTier?: ServiceTierOpenAISettingValue;
+	hideThinking?: boolean;
+	advisor?: boolean;
+	/** Print mode: wake the session with background-job results before exiting (`async.printWake`). */
+	waitAsync?: boolean;
+	consult?: boolean;
+	consultModel?: string;
+	externalThinking?: boolean;
+	continue?: boolean;
 	resume?: string | true;
 	/** `--restore`: resume the session {@link resume} names, then go on with what its last process left unfinished. */
 	restore?: boolean;
@@ -56,6 +64,7 @@ export interface Args extends TableFlagFields {
 	approvalMode?: ApprovalMode;
 	/** `--output-schema-mode`; with `--output-schema` the session defaults to `strict`. */
 	outputSchemaMode?: StructuredSubagentSchemaMode;
+	ptc?: "off" | "on" | "auto";
 	messages: string[];
 	fileArgs: string[];
 	/** Extension-registered flags this parse recognized — name to value. */

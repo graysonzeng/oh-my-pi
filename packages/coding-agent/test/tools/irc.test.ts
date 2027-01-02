@@ -643,13 +643,15 @@ describe("IRC", () => {
 			expect(session.ircWakesPending).toBe(false);
 		});
 
-		it("queues peer IRC as an interrupt while a turn is streaming", async () => {
+		it("queues ordinary peer IRC as an aside while a turn is streaming", async () => {
 			const { session, promptSpy } = realSession(true);
 
 			const outcome = await session.deliverIrcMessage(inbound("msg-2", "mid-turn note"));
 			expect(outcome).toBe("injected");
 			expect(promptSpy).not.toHaveBeenCalled();
 			expect(await session.agent.hasIrcInterrupts?.()).toBe(true);
+			expect(session.agent.peekSteeringQueue()).toHaveLength(0);
+			expect(session.drainPendingIrcInboxMessages("0-Me").map(msg => msg.body)).toEqual(["mid-turn note"]);
 		});
 
 		it("queues a mid-turn broadcast or progress note for the next boundary without interrupting a wait", async () => {
@@ -663,12 +665,41 @@ describe("IRC", () => {
 			expect(session.hasQueuedIrcFrom("0-Peer")).toBe(true);
 		});
 
-		it("queues parent IRC as steering while a subagent turn is streaming", async () => {
+		it("queues interrupt:true peer IRC as an interrupt while a turn is streaming", async () => {
+			const { session, promptSpy } = realSession(true);
+
+			const outcome = await session.deliverIrcMessage(inbound("msg-2-int", "urgent peer note", { interrupt: true }));
+			expect(outcome).toBe("injected");
+			expect(promptSpy).not.toHaveBeenCalled();
+			expect(await session.agent.hasIrcInterrupts?.()).toBe(true);
+			expect(session.agent.peekSteeringQueue()).toHaveLength(0);
+		});
+
+		it("steers direct parent IRC while a subagent turn is streaming", async () => {
 			const { session, promptSpy } = realSession(true);
 			registry.register({ id: "0-Child", displayName: "task", kind: "sub", parentId: "Main", session });
 
 			const outcome = await session.deliverIrcMessage(
 				inbound("msg-parent", "change approach", { from: "Main", to: "0-Child" }),
+			);
+			const queued = session.agent.peekSteeringQueue();
+			expect(outcome).toBe("injected");
+			expect(promptSpy).not.toHaveBeenCalled();
+			expect(session.agent.hasIrcInterrupts?.()).toBe(false);
+			expect(queued).toHaveLength(1);
+			const parentSteer = queued[0];
+			expect(parentSteer?.role).toBe("user");
+			if (parentSteer?.role !== "user") throw new Error("expected queued parent IRC steer");
+			expect(parentSteer.content).toContain("change approach");
+			expect(session.drainPendingIrcInboxMessages("0-Child")).toEqual([]);
+		});
+
+		it("queues interrupt:true parent IRC as steering while a subagent turn is streaming", async () => {
+			const { session, promptSpy } = realSession(true);
+			registry.register({ id: "0-Child", displayName: "task", kind: "sub", parentId: "Main", session });
+
+			const outcome = await session.deliverIrcMessage(
+				inbound("msg-parent-int", "change approach", { from: "Main", to: "0-Child", interrupt: true }),
 			);
 			const queued = session.agent.peekSteeringQueue();
 			expect(outcome).toBe("injected");

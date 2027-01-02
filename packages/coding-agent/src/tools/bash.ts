@@ -583,7 +583,6 @@ function normalizeReady(ready: ServiceReady | undefined): ServiceReady | undefin
 	const timeout = Number.isFinite(ready.timeout) ? ready.timeout : undefined;
 	return { log, host, port, timeout };
 }
-
 export interface BashToolOptions {}
 
 type ManagedBashJobCompletion =

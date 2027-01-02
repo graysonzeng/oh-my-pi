@@ -5,6 +5,8 @@ import "./grep";
 import "./glob";
 import "./find";
 import "./lsp";
+import "./code-intel";
+import "./consult";
 import "./web-search";
 import "./media-gen";
 import "./memory";

@@ -32,7 +32,13 @@ describe("isUnexpectedStopCandidate", () => {
 		["tool call", "stop", [text, { type: "toolCall", id: "call-1", name: "bash", arguments: {} }], false],
 		["whitespace", "stop", [{ ...text, text: "  \n\t " }], false],
 		["empty output", "stop", [], false],
-		["signed thinking", "stop", [{ ...thinking, thinkingSignature: "reasoning_content" }], true],
+		["signed thinking", "stop", [{ ...thinking, thinkingSignature: "sig_anthropic" }], true],
+		[
+			"OpenAI reasoning-field-name thinking",
+			"stop",
+			[{ ...thinking, thinkingSignature: "reasoning_content" }],
+			false,
+		],
 		["unsigned thinking", "stop", [thinking], false],
 		// A signed empty reasoning item must not cause an already-delivered image to be regenerated.
 		[

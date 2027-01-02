@@ -78,7 +78,6 @@ describe("SDK workpool yield schema", () => {
 				sessionManager: SessionManager.inMemory(),
 				settings: Settings.isolated({ ...toolSettings, inlineToolDescriptors: "on" }),
 				model: getBundledModel("openai", "gpt-4o-mini"),
-				requireYieldTool: true,
 				toolNames: ["yield"],
 				outputSchema: {
 					type: "object",

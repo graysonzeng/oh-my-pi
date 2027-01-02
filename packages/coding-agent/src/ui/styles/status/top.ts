@@ -12,9 +12,9 @@
  *   (the theme's dot for the powerline styles), no caps.
  *
  * The gauge is a rule in the session accent up to the context share and in
- * the border color after it. With `contextLine: "embedded"` (default) the
- * context segments leave the groups and the gauge carries their percent and
- * window labels; `annotated`/`embedded` also mark where background
+ * the border color after it. With `contextLine: "annotated"` (default) the
+ * gauge marks where background compaction starts and auto-compaction fires;
+ * `"embedded"` moves the context segments into the gauge as well.
  * compaction starts, where auto-compaction fires and, while a compaction is
  * queued for the next send, the tokens it cuts down to (the share it cuts
  * dotted).
@@ -96,7 +96,7 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 	const accentHex = look.accent ? sessionAccentHex(theme, look.accent) : undefined;
 	const lit = accentHex ? fgSgr(accentHex, theme.depth) : theme.fgSgr("borderAccent");
 	const rule = theme.symbols.box.horizontal;
-	const mode = look.contextLine ?? "embedded";
+	const mode = look.contextLine ?? "annotated";
 	const { percent, window } = look.context;
 	if (mode === "off" || (percent === null && window <= 0)) return `${BG_DEFAULT}${lit}${rule.repeat(width)}\x1b[39m`;
 

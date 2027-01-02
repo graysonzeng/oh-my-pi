@@ -14,6 +14,7 @@ import {
 	toSkillFrontmatter,
 	writeManagedSkill,
 } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
+import { MAX_SKILL_DESCRIPTION_CHARS } from "@oh-my-pi/pi-coding-agent/capability/skill";
 import { BUILTIN_SKILLS_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-skills";
 import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { parseFrontmatter, removeWithRetries } from "@oh-my-pi/pi-utils";
@@ -230,9 +231,16 @@ describe("managed-skills primitives", () => {
 			{
 				label: "final serialized size over the cap",
 				name: "fin",
-				body: "a".repeat(MAX_MANAGED_SKILL_BYTES - 200),
-				description: "b".repeat(500),
+				body: "a".repeat(MAX_MANAGED_SKILL_BYTES - 40),
+				description: "b".repeat(MAX_SKILL_DESCRIPTION_CHARS),
 				error: /bytes/,
+			},
+			{
+				label: "description over the listing budget",
+				name: "long-desc",
+				body: "body",
+				description: "d".repeat(MAX_SKILL_DESCRIPTION_CHARS + 1),
+				error: new RegExp(String(MAX_SKILL_DESCRIPTION_CHARS)),
 			},
 			{ label: "whitespace description", name: "blank", description: "   ", error: /non-empty description/ },
 			{ label: "whitespace body", name: "nobody", body: "  \n ", error: /non-empty body/ },

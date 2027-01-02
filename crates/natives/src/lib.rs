@@ -52,6 +52,7 @@ mod dbus_rt;
 pub mod desktop;
 #[cfg(not(target_family = "wasm"))]
 pub mod devicecheck;
+
 pub mod diff;
 /// Directory change watching via `ReadDirectoryChangesW` (Windows).
 #[cfg(not(target_family = "wasm"))]

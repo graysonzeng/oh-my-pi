@@ -36,7 +36,8 @@ describe("baseWindowTokens", () => {
 		// 1M less its 15% reserve would be 850K; the default stops at 690K.
 		expect(resolveThresholdTokens(window, base)).toBe(690_000);
 		expect(resolveThresholdTokens(window, { ...base, baseWindowTokens: window })).toBe(850_000);
-		expect(resolveThresholdTokens(window, { ...base, thresholdPercent: 90 })).toBe(900_000);
+		// A configured percentage bypasses the 690K ceiling, clamped to the usable window (850K).
+		expect(resolveThresholdTokens(window, { ...base, thresholdPercent: 90 })).toBe(850_000);
 		// A window whose reserve-based trigger sits below the ceiling keeps it.
 		expect(resolveThresholdTokens(800_000, base)).toBe(680_000);
 	});

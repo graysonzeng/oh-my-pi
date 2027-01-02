@@ -81,6 +81,8 @@ export interface RunContext {
 	filename?: string;
 	/** Where the run logs what it changes (`file-tracking.ts`). */
 	touchLog?: RunTouchLog;
+	/** PTC restricted I/O flag snapshotted when the run starts. */
+	restrictedIo: boolean;
 	finalExpressionSet: boolean;
 	finalExpressionValue: unknown;
 	/** False once the cell returns, even in async work that inherited its context. */
@@ -103,6 +105,12 @@ export interface RuntimeOptions {
 	localRoots?: Record<string, string>;
 	/** Selected package directory consulted after the importing file's project. */
 	packageRoot?: string;
+	/**
+	 * PTC restricted I/O profile: hide the injected `fs` helper and stub `fetch`
+	 * so cells use session tools. `process` is left intact (subsetting it
+	 * segfaults workers that share puppeteer/worker_threads internals).
+	 */
+	restrictedIo?: boolean;
 }
 
 // Strict base64: characters from the standard alphabet plus optional `=` padding, and a
@@ -117,6 +125,7 @@ const PRELUDE_GLOBAL_KEYS = [
 	"print",
 	"tool",
 	"functions",
+	"catalog",
 	"completion",
 	"output",
 	"agent",
@@ -202,6 +211,10 @@ function compiles(source: string): boolean {
 	}
 }
 
+function restrictedFetch(): never {
+	throw new Error("fetch is disabled in PTC eval. Use session tools such as tool.web_search instead.");
+}
+
 /**
  * Shared JS runtime for the eval worker and the browser tab worker. Owns the prelude,
  * helper bag, console bridge, and indirect-eval execution. Emits text/output/tool-call
@@ -252,6 +265,24 @@ export class JsRuntime {
 	#als = new AsyncLocalStorage<RunContext>();
 	#moduleLoader: LocalModuleLoader;
 	#localRoots: Record<string, string>;
+	#restrictedIo = false;
+	#restrictedResolver = (): boolean | undefined => {
+		const run = this.#als.getStore();
+		return !this.#disposed && run?.active ? run.restrictedIo : undefined;
+	};
+
+	setRestrictedIo(restricted: boolean): void {
+		if (this.#disposed) throw new Error("Cannot set restricted I/O on a disposed JS runtime");
+		this.#restrictedIo = restricted;
+		// Do not rewrite realm globals here. Overlapping cells and a later
+		// unrestricted runtime share one Bun realm; I/O policy is snapshotted
+		// onto RunContext at run() and resolved through ALS.
+	}
+
+	#writeRestrictedIoGlobals(): void {
+		patchRestrictedIoOnce();
+		RUN_RESTRICTED_RESOLVERS.add(this.#restrictedResolver);
+	}
 
 	constructor(opts: RuntimeOptions) {
 		this.#cwd = opts.initialCwd;
@@ -275,6 +306,7 @@ export class JsRuntime {
 			emitStatus: event => this.#activeHooks("emitStatus")?.onDisplay({ type: "status", event }),
 		});
 		this.#install(opts.extraGlobals);
+		this.setRestrictedIo(opts.restrictedIo === true);
 	}
 
 	/** The touch log of the run whose code is executing now; undefined outside a run or when it keeps none. */
@@ -380,6 +412,7 @@ export class JsRuntime {
 				hooks,
 				cwd: this.#cwd,
 				localRoots: this.#localRoots,
+				restrictedIo: this.#restrictedIo,
 				finalExpressionSet: false,
 				finalExpressionValue: undefined,
 				active: true,
@@ -394,6 +427,7 @@ export class JsRuntime {
 		hooks: RuntimeHooks,
 		options: { runId?: string; cwd?: string; localRoots?: Record<string, string>; touchLog?: RunTouchLog } = {},
 	): Promise<unknown> {
+		this.#writeRestrictedIoGlobals();
 		const context: RunContext = {
 			runId: options.runId ?? crypto.randomUUID(),
 			hooks,
@@ -401,6 +435,7 @@ export class JsRuntime {
 			localRoots: options.localRoots ?? this.#localRoots,
 			filename,
 			touchLog: options.touchLog,
+			restrictedIo: this.#restrictedIo,
 			finalExpressionSet: false,
 			finalExpressionValue: undefined,
 			active: true,
@@ -628,12 +663,14 @@ export class JsRuntime {
 			createRequire,
 			fs,
 		};
-
 		const allGlobalKeys = new Set<string>([
 			...Object.keys(injected),
 			...Object.keys(extraGlobals ?? {}),
 			...PRELUDE_GLOBAL_KEYS,
 		]);
+		allGlobalKeys.delete("fs");
+		allGlobalKeys.delete("fetch");
+		allGlobalKeys.delete("__omp_restricted_io__");
 
 		this.#reservedGlobalKeys = allGlobalKeys;
 		for (const key of allGlobalKeys) {
@@ -642,7 +679,11 @@ export class JsRuntime {
 
 		const hostConsole = globalThis.console;
 		try {
-			Object.assign(globalThis, injected, extraGlobals ?? {});
+			const assignable: Record<string, unknown> = { ...injected, ...extraGlobals };
+			delete assignable.fs;
+			delete assignable.fetch;
+			delete assignable.__omp_restricted_io__;
+			Object.assign(globalThis, assignable);
 			// The prelude assigns its console bridge and aliases after helpers are in place.
 			indirectEval(JAVASCRIPT_PRELUDE_SOURCE);
 			this.#guestConsole.value = globalThis.console;
@@ -650,6 +691,8 @@ export class JsRuntime {
 			globalThis.console = hostConsole;
 		}
 		this.#recordGlobals();
+		RUN_RESTRICTED_RESOLVERS.add(this.#restrictedResolver);
+		patchRestrictedIoOnce();
 	}
 
 	dispose(): void {
@@ -657,6 +700,8 @@ export class JsRuntime {
 		this.#disposed = true;
 		// Disposal releases realm run ownership, so a run abandoned by timeout cannot hold it forever.
 		if (activeGlobalRun?.owner === this.#globalOwner) closeGlobalRun(activeGlobalRun);
+		RUN_RESTRICTED_RESOLVERS.delete(this.#restrictedResolver);
+		FS_OVERRIDES.delete(this.#globalOwner);
 		for (const key of this.#ownedGlobalKeys) releaseGlobalKey(key, this.#globalOwner);
 		this.#ownedGlobalKeys.clear();
 		this.#reservedGlobalKeys.clear();
@@ -683,6 +728,7 @@ interface GlobalStack {
 // Track reserved helper globals by owner so disposing one runtime restores the next active
 // owner (or the original process global after the last owner), not a stale snapshot.
 const GLOBAL_STACKS = new Map<string, GlobalStack>();
+const FS_OVERRIDES = new Map<symbol, unknown>();
 
 function snapshotGlobal(key: string): GlobalSnapshot {
 	return {
@@ -751,6 +797,7 @@ function assertCanUseGlobalOwner(owner: symbol, action: string): void {
 function activateGlobalOwner(owner: symbol, keys: Iterable<string>, action: string): void {
 	assertCanUseGlobalOwner(owner, action);
 	for (const key of keys) {
+		if (key === "fetch" || key === "fs" || key === "__omp_restricted_io__") continue;
 		const stack = GLOBAL_STACKS.get(key);
 		const index = stack?.entries.findIndex(entry => entry.owner === owner) ?? -1;
 		if (!stack || index === -1) throw new Error(`Cannot ${action} on a disposed JS runtime`);
@@ -759,6 +806,7 @@ function activateGlobalOwner(owner: symbol, keys: Iterable<string>, action: stri
 		stack.entries.push(entry);
 		(globalThis as Record<string, unknown>)[key] = entry.value;
 	}
+	if (restrictedIoPatched) patchRestrictedIoOnce();
 }
 
 function closeGlobalRun(run: GlobalRun): void {
@@ -816,6 +864,48 @@ function captureStream(stream: NodeJS.WriteStream, activeHooks: () => RuntimeHoo
 		return true;
 	};
 	return scopeOutputProperty(stream, "write", { value: write }, activeHooks);
+}
+
+/** Per-runtime ALS restricted-I/O flags; the active async continuation wins. */
+const RUN_RESTRICTED_RESOLVERS = new Set<() => boolean | undefined>();
+
+let restrictedIoPatched = false;
+const PROCESS_FETCH = globalThis.fetch;
+
+function activeRestrictedIo(): boolean {
+	for (const resolve of RUN_RESTRICTED_RESOLVERS) {
+		const restricted = resolve();
+		if (restricted !== undefined) return restricted;
+	}
+	return false;
+}
+
+function patchRestrictedIoOnce(): void {
+	if (restrictedIoPatched) return;
+	restrictedIoPatched = true;
+	Object.defineProperty(globalThis, "__omp_restricted_io__", {
+		configurable: true,
+		enumerable: true,
+		get: activeRestrictedIo,
+	});
+	globalThis.fetch = ((...args: Parameters<typeof fetch>) => {
+		if (activeRestrictedIo()) restrictedFetch();
+		return PROCESS_FETCH(...args);
+	}) as typeof fetch;
+	Object.defineProperty(globalThis, "fs", {
+		configurable: true,
+		enumerable: true,
+		get: () => {
+			if (activeRestrictedIo()) return undefined;
+			const owner = activeGlobalRun?.owner;
+			return owner !== undefined && FS_OVERRIDES.has(owner) ? FS_OVERRIDES.get(owner) : fs;
+		},
+		set: value => {
+			if (activeRestrictedIo()) return;
+			const owner = activeGlobalRun?.owner;
+			if (owner !== undefined) FS_OVERRIDES.set(owner, value);
+		},
+	});
 }
 
 /** Coerce a `write()` chunk to text, honoring an explicit encoding for byte chunks. */

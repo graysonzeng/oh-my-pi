@@ -27,6 +27,8 @@ export function createSessionDefaults() {
 		addDisposer: () => {},
 		setProjectMoveScope: () => {},
 		getWorkPoolYieldItems: () => [],
+		getAsyncJobSnapshot: () => null,
+		trackIrcReply: () => {},
 		settings: Settings.isolated(),
 	} satisfies Partial<AgentSession>;
 }

@@ -482,7 +482,27 @@ describe("AgentSession advisor context maintenance", () => {
 	);
 
 	function portableSummarizer(id: string, text: string): MockModel {
-		const summarizer = createMockModel({ id, provider: "openai", handler: () => ({ content: [text] }) });
+		const summary = [
+			"## Goal",
+			"Compact advisor context.",
+			"## Constraints & Preferences",
+			"Preserve readable decisions.",
+			"## Progress",
+			"Maintained advisor history.",
+			"## Key Decisions",
+			text,
+			"## Verification",
+			"Not run.",
+			"## Artifact & Source Pointers",
+			"None.",
+			"## Next Steps",
+			"Continue review.",
+			"## Critical Context",
+			"None.",
+			"## Additional Notes",
+			"None.",
+		].join("\n\n");
+		const summarizer = createMockModel({ id, provider: "openai", handler: () => ({ content: [summary] }) });
 		Object.assign(summarizer, { remoteCompaction: { enabled: true, v2StreamingEnabled: false } });
 		return summarizer;
 	}
@@ -503,6 +523,10 @@ describe("AgentSession advisor context maintenance", () => {
 			cfgCompactionKeepRecentTokens.set(settings, 1);
 			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([active, summarizer]);
 			vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+			vi.spyOn(modelRegistry, "getApiKeyWithCredentialForProvider").mockResolvedValue({
+				apiKey: "test-key",
+				credentialId: undefined,
+			});
 			advisor.state.messages.push(
 				{ role: "user", content: "archived readable decision", timestamp: Date.now() - 3_000 },
 				usageAnchor(advisorMock, Date.now() - 2_000),

@@ -68,6 +68,22 @@ describe("read → edit round-trip for out-of-cwd files", () => {
 		expect(await Bun.file(outFile).text()).toBe("ALPHA\nbeta\n");
 	});
 
+	it("leaves an out-of-cwd snapshot candidate untouched and asks for its full path", async () => {
+		const outDir = await tempDir(os.tmpdir(), "read-edit-out-");
+		const outFile = path.join(outDir, "tool.py");
+		await Bun.write(outFile, "value = 1\n");
+		const readResult = await new ReadTool(session).execute("read-outside-policy", { path: outFile });
+		const read = readResult.content.flatMap(c => (c.type === "text" ? [c.text] : [])).join("\n");
+		const tag = /#([0-9A-F]{4})\]/.exec(read)![1];
+		const result = await hashlineEdit(`[tool.py#${tag}]\nPUT 1.=1:\n+value = 2`);
+		const editText = result.content.flatMap(c => (c.type === "text" ? [c.text] : [])).join("\n");
+		expect(result.isError).toBe(true);
+		expect(editText).toContain("File not found: tool.py");
+		expect(editText).toContain(await fs.realpath(outFile));
+		expect(editText).toContain("if that is the file you mean, re-issue the edit under");
+		expect(await Bun.file(outFile).text()).toBe("value = 1\n");
+	});
+
 	it("round-trips a home-relative path through read and edit", async () => {
 		const homeFile = path.join(await tempDir(os.homedir(), ".omp-read-edit-"), "settings.txt");
 		await Bun.write(homeFile, "alpha\nbeta\n");

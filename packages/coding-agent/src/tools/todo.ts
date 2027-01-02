@@ -7,6 +7,7 @@ import {
 	type TodoToolDetails,
 	todoTaskTargets,
 } from "./details/todo";
+export type { TodoPhase };
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 

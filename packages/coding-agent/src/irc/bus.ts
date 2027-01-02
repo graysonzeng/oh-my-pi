@@ -10,6 +10,7 @@
  */
 
 import { type IrcDeliveryReceipt, type IrcMessage } from "./irc-types";
+export type { IrcMessage };
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -41,7 +42,7 @@ export interface IrcWaitFilter {
 }
 
 /** Whether a bus wait under `filter` consumes `msg`. */
-function ircWaitAccepts(filter: IrcWaitFilter, msg: IrcMessage): boolean {
+export function ircWaitAccepts(filter: IrcWaitFilter, msg: IrcMessage): boolean {
 	if (filter.from !== undefined && msg.from !== filter.from) return false;
 	if (!filter.directOnly || (!msg.broadcast && !msg.progress)) return true;
 	return !msg.progress && (filter.repliesFrom?.includes(msg.from) ?? false);

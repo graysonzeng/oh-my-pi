@@ -376,4 +376,25 @@ describe("AgentSession empty stop guard", () => {
 		expect(h.messages().at(-1)?.role).toBe("assistant");
 		expect(assistantTexts(h.messages())).toEqual(texts);
 	});
+
+	it.each(["reasoning_content", "reasoning", "reasoning_text"] as const)(
+		"retries a thinking-only stop whose signature is the OpenAI field name %s",
+		async signature => {
+			const h = await createHarness([
+				recordCall,
+				thinkingStop("I should inspect the next file.", {
+					content: [
+						{ type: "thinking", thinking: "I should inspect the next file.", thinkingSignature: signature },
+					],
+				}),
+				reply(`finished after ${signature} retry`),
+			]);
+
+			await h.run(`record ${signature}`);
+
+			expect(h.mock.calls).toHaveLength(3);
+			expect(assistantTexts(h.messages())).toContain(`finished after ${signature} retry`);
+			expect(h.reminderCount()).toBe(1);
+		},
+	);
 });

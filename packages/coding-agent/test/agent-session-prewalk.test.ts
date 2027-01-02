@@ -1191,6 +1191,57 @@ describe("AgentSession prewalk", () => {
 			expect(continueCount).toBe(2);
 		});
 
+		it("switches when an eval cell nested-writes (PTC/Code Mode)", async () => {
+			const nestedWriteEval: AgentTool<typeof emptySchema, { statusEvents: Array<{ op: string }> }> = {
+				name: "eval",
+				label: "Eval",
+				description: "Run a cell",
+				parameters: emptySchema,
+				async execute() {
+					return {
+						content: [{ type: "text", text: "wrote via tool.write" }],
+						details: { statusEvents: [{ op: "write", path: "src/app.ts", chars: 12 }] },
+					};
+				},
+			};
+			const created = createSession([toolCall("t1", "record"), toolCall("t2", "eval"), say("done")], {
+				tools: [recordTool, nestedWriteEval],
+				registry: [recordTool, nestedWriteEval],
+			});
+
+			await created.session.prompt("implement via eval");
+
+			expect(created.requested).toEqual(seq(created, "PPT"));
+			expect(created.session.model?.id).toBe(created.target.id);
+		});
+
+		it("does not switch on an eval cell that only nested-reads", async () => {
+			const nestedReadEval: AgentTool<typeof emptySchema, { statusEvents: Array<{ op: string }> }> = {
+				name: "eval",
+				label: "Eval",
+				description: "Run a cell",
+				parameters: emptySchema,
+				async execute() {
+					return {
+						content: [{ type: "text", text: "read via tool.read" }],
+						details: { statusEvents: [{ op: "read", path: "src/app.ts", chars: 40 }] },
+					};
+				},
+			};
+			const created = createSession(
+				[toolCall("t1", "record"), toolCall("t2", "eval"), say("Still planning."), say("Done planning.")],
+				{
+					tools: [recordTool, nestedReadEval],
+					registry: [recordTool, nestedReadEval],
+				},
+			);
+
+			await created.session.prompt("inspect via eval");
+
+			expect(created.requested).toEqual(seq(created, "PPPP"));
+			expect(created.session.model?.id).toBe(created.primary.id);
+		});
+
 		it("resets the continue nudge cap on a new top-level user task so a later edit task still hands off", async () => {
 			const created = createSession(
 				[

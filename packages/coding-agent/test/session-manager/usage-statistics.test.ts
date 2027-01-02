@@ -39,7 +39,7 @@ const appendAssistant = (session: SessionManager, u: Usage) =>
 	session.appendMessage({ ...assistantMsg("hi"), usage: u });
 
 describe("SessionManager usage statistics", () => {
-	it("records usage as the leaf of its current owner, off-branch when late; forks land on late usage", () => {
+	it("records usage as the leaf of its current owner, off-branch when late; forks land on late usage", async () => {
 		const session = SessionManager.inMemory();
 		const owner = session.appendMessage(userMsg("owner"));
 		const ownUsage = appendUsage(session, owner)!;
@@ -65,7 +65,7 @@ describe("SessionManager usage statistics", () => {
 		expect(buildSessionContext(session.getEntries()).messages.at(-1)).toMatchObject({ content: "successor" });
 
 		// Forking from the usage entry lands on that entry, not its captured leaf.
-		session.createBranchedSession(usageId);
+		await session.createBranchedSession(usageId);
 		expect(session.getBranch().map(entry => entry.id)).toEqual([owner, usageId]);
 		const next = session.appendMessage({ role: "user", content: "next", timestamp: 3 });
 		expect(session.getEntry(next)?.parentId).toBe(usageId);
@@ -207,5 +207,48 @@ describe("SessionManager usage statistics", () => {
 		expect(session.getAssistantCacheStatistics()).toEqual({ input: 0, cacheRead: 0, cacheWrite: 0 });
 		appendAssistant(session, usage({ input: 50, output: 5, cacheRead: 450, cacheWrite: 0, totalTokens: 505 }));
 		expect(session.getAssistantCacheStatistics()).toEqual({ input: 50, cacheRead: 450, cacheWrite: 0 });
+	});
+
+	it("keeps billed cost from off-leaf entries after the current branch is cut back", async () => {
+		const session = SessionManager.inMemory();
+		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		const firstAssistantId = session.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "first" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4",
+			usage: {
+				input: 1,
+				output: 2,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 3,
+				cost: { input: 1, output: 8, cacheRead: 0, cacheWrite: 0, total: 9 },
+			},
+			stopReason: "stop",
+			timestamp: 2,
+		});
+		session.appendMessage({ role: "user", content: "again", timestamp: 3 });
+		session.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "second" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4",
+			usage: {
+				input: 1,
+				output: 2,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 3,
+				cost: { input: 1, output: 8, cacheRead: 0, cacheWrite: 0, total: 9 },
+			},
+			stopReason: "stop",
+			timestamp: 4,
+		});
+		expect(session.getUsageStatistics().cost).toBeCloseTo(18, 8);
+		await session.branch(firstAssistantId);
+		expect(session.getUsageStatistics().cost).toBeCloseTo(18, 8);
 	});
 });

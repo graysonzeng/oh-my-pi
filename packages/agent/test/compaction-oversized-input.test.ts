@@ -13,9 +13,21 @@ import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { checkpointSummary } from "./helpers";
 import { sonnet, spyComplete, textReply } from "./helpers/tagent2";
 
 const model = (contextWindow: number): Model => ({ ...sonnet(), contextWindow });
+
+/**
+ * A structurally valid local summary whose `## Goal` body carries the fold's
+ * call number, so a test can tell which window's answer it received without
+ * loosening the harness's required-heading contract.
+ */
+function localSummary(call: number): string {
+	return checkpointSummary({ "## Goal": `summary ${call}` });
+}
+
+const validSummary = checkpointSummary({ "## Goal": "summary" });
 
 /** ~4 chars per cl100k token, so each turn is roughly `tokens` tokens of input. */
 function turn(index: number, tokens: number): AgentMessage[] {
@@ -57,16 +69,16 @@ afterEach(() => {
 
 describe("summarization input budget", () => {
 	test("summarizes a fitting conversation in one call, carrying a caller-supplied previous summary", async () => {
-		const spy = spyComplete();
+		const spy = spyComplete(textReply(validSummary));
 		const summary = await generateSummary(turn(1, 200), model(200_000), 16_384, "k", undefined, undefined, "earlier");
-		expect(summary).toBe("summary");
+		expect(summary).toBe(validSummary);
 		const prompts = promptsOf(spy);
 		expect(prompts).toHaveLength(1);
 		expect(prompts[0]).toContain("<previous-summary>\nearlier\n</previous-summary>");
 	});
 
 	test("preserves a whole message that fits beside a large output allowance", async () => {
-		const spy = spyComplete();
+		const spy = spyComplete(textReply(validSummary));
 		const text = `BEGIN HISTORY${" work".repeat(30_000)} END OF HISTORY`;
 		await generateSummary(
 			[{ role: "user", content: text, timestamp: 1 }],
@@ -92,7 +104,9 @@ describe("summarization input budget", () => {
 			content: `segment-${i}${text}`,
 			timestamp: i,
 		}));
-		const spy = spyComplete(textReply("short")).mockResolvedValueOnce(textReply(text));
+		const spy = spyComplete(textReply(checkpointSummary({ "## Goal": "short" }))).mockResolvedValueOnce(
+			textReply(checkpointSummary({ "## Goal": text })),
+		);
 		await generateSummary(
 			messages,
 			model(Math.ceil((output + size * 2.5) / 0.8)),
@@ -114,17 +128,17 @@ describe("summarization input budget", () => {
 
 	test("folds a conversation larger than the summarizer window across calls", async () => {
 		let call = 0;
-		const spy = vi.spyOn(ai, "completeSimple").mockImplementation(async () => textReply(`summary ${++call}`));
+		const spy = vi.spyOn(ai, "completeSimple").mockImplementation(async () => textReply(localSummary(++call)));
 		// The conversation plus the requested output exceeds the discounted 40k window.
 		const summary = await generateSummary(turns(12), model(40_000), 16_384, "test-key");
 
 		const prompts = promptsOf(spy);
 		expect(prompts.length).toBeGreaterThan(1);
-		expect(summary).toBe(`summary ${prompts.length}`);
+		expect(summary).toBe(localSummary(prompts.length));
 		// Every window fits, and each after the first carries the summary of the ones before it.
 		for (const prompt of prompts) expect(prompt.length).toBeLessThan(40_000 * 4);
 		expect(prompts[0]).not.toContain("<previous-summary>");
-		expect(prompts[1]).toContain("<previous-summary>\nsummary 1\n</previous-summary>");
+		expect(prompts[1]).toContain(`<previous-summary>\n${localSummary(1)}\n</previous-summary>`);
 		// The fold covers the whole span.
 		expect(prompts[0]).toContain("turn 0");
 		expect(prompts.at(-1)).toContain("turn 11");
@@ -142,12 +156,12 @@ describe("summarization input budget", () => {
 		// The catalog's window can exceed what the credential gets (beta-gated 1M windows):
 		// the rejection is the only authority, so the fold halves the window instead of failing.
 		let call = 0;
-		const { accepted, rejected } = spyProviderCap(160_000, () => `summary ${++call}`);
+		const { accepted, rejected } = spyProviderCap(160_000, () => localSummary(++call));
 		const summary = await generateSummary(turns(60), model(400_000), 16_384, "test-key");
 
 		expect(rejected.length).toBeGreaterThan(0);
 		expect(rejected.length).toBeLessThan(4);
-		expect(summary).toBe(`summary ${call}`);
+		expect(summary).toBe(localSummary(call));
 		expect(accepted[0]).toContain("turn 0");
 		expect(accepted.at(-1)).toContain("turn 59");
 	});
@@ -155,8 +169,8 @@ describe("summarization input budget", () => {
 	test("keeps the window floor inside a small model's context", async () => {
 		// An absolute 16,384-token floor plus reserves would exceed a 40k window outright; the floor
 		// scales with the window, so a small-context model still folds.
-		const { accepted } = spyProviderCap(26_000, () => "summary");
-		expect(await generateSummary(turns(12), model(40_000), 16_384, "test-key")).toBe("summary");
+		const { accepted } = spyProviderCap(26_000, () => validSummary);
+		expect(await generateSummary(turns(12), model(40_000), 16_384, "test-key")).toBe(validSummary);
 		expect(accepted.length).toBeGreaterThan(1);
 		expect(accepted[0]).toContain("turn 0");
 		expect(accepted.at(-1)).toContain("turn 11");
@@ -175,13 +189,13 @@ describe("summarization input budget", () => {
 					errorId: AIError.create(AIError.Flag.ContextOverflow),
 				};
 			}
-			return textReply(`summary ${++call}`);
+			return textReply(localSummary(++call));
 		});
 
 		const summary = await generateSummary(turns(60), model(400_000), 16_384, "test-key");
 
 		expect(rejected.length).toBeGreaterThan(0);
-		expect(summary).toBe(`summary ${call}`);
+		expect(summary).toBe(localSummary(call));
 	});
 
 	test("propagates a non-overflow failure instead of shrinking", async () => {

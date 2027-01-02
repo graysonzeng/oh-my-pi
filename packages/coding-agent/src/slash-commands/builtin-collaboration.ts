@@ -116,7 +116,11 @@ async function toggleAdvisor(
 		active = session.setAdvisorEnabled(true);
 		if (warnings.length > 0) await warn(`WATCHDOG.yml: ${sanitizeDisplayWarnings(warnings).join("; ")}`);
 	}
-	return active ? "Advisor enabled." : "Advisor setting enabled, but no model is assigned to the 'advisor' role.";
+	return active
+		? "Advisor enabled."
+		: session.getAdvisorStats().advisors.some(a => a.status === "same_model")
+			? "Advisor enabled, but paused: it resolves to the same model as the active model. Set advisor.allowSameModel to run it anyway."
+			: "Advisor setting enabled, but no model is assigned to the 'advisor' role.";
 }
 
 const ADVISOR_TOGGLES = ["", "toggle", "on", "off"];
@@ -176,6 +180,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			const stats = session.getAdvisorStats();
 			if (stats.active && stats.advisors.length > 1) return `Advisor: on (${stats.advisors.length} advisors)`;
 			if (stats.active && stats.model) return `Advisor: on (${stats.model.provider}/${stats.model.id})`;
+			if (stats.advisors.some(a => a.status === "same_model")) return "Advisor: on, paused (same model as active)";
 			if (stats.configured) return "Advisor: configured, no model";
 			return "Advisor: off";
 		},

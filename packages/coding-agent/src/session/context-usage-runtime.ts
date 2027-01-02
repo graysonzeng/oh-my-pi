@@ -13,10 +13,10 @@ import { cfgImagesEvictionStep } from "../modes/settings";
 import type { AgentSession } from "./agent-session";
 import { resolveSpeculationMethod } from "./compaction";
 import { estimateInlineSavings } from "./snapcompact-inline";
-import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { resolveSpeculationLeadTokens } from "./speculation-lead";
 
 import { cfgSnapcompactShape, cfgSnapcompactSystemPrompt, cfgSnapcompactToolResults } from "./context-settings";
+import { effectiveCompactionSettings } from "./context-strategy-experiment";
 
 /** Resolve session policy before handing pure boundary arithmetic to the UI. */
 export function getSessionCompactionBoundaries(
@@ -25,7 +25,7 @@ export function getSessionCompactionBoundaries(
 	model?: Model | null,
 ): CompactionBoundaries | null {
 	if (!(contextWindow > 0)) return null;
-	const configured = resolveModelCompactionSettings(settings, model);
+	const configured = effectiveCompactionSettings(settings, contextWindow, model);
 	const compaction: CompactionSettings = configured;
 	if (!compaction.enabled || compaction.strategy === "off") return null;
 	const threshold = resolveThresholdTokens(contextWindow, compaction);
@@ -72,8 +72,13 @@ export function computeSessionContextBreakdown(
 	session: AgentSession,
 	snapcompact?: ContextSavingsEstimate,
 ): ContextBreakdown {
+	const contextWindow = session.model?.contextWindow ?? 0;
 	return computeContextBreakdown(session, {
-		compaction: resolveModelCompactionSettings(session.settings, session.model),
+		compaction: effectiveCompactionSettings(
+			session.settings,
+			contextWindow > 0 ? contextWindow : undefined,
+			session.model,
+		),
 		sourceRevision: session.settings.revision,
 		snapcompact,
 	});

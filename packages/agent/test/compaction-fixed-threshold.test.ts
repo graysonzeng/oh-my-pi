@@ -25,14 +25,15 @@ describe("fixed compaction trigger near the window", () => {
 		[window, fixed(300_000), budget],
 		[window, fixed(window), budget],
 		[window, fixed(-1), budget],
-		// Below the window: exact.
-		[window, fixed(window - 1), window - 1],
-		[window, fixed(budget + 1), budget + 1],
+		// Soft-cap contract (workflow): triggers inside the reserve clamp to the usable budget;
+		// triggers below the usable budget stay exact.
+		[window, fixed(window - 1), budget],
+		[window, fixed(budget + 1), budget],
 		[window, fixed(100_000), 100_000],
 		[1_000_000, fixed(300_000), 300_000],
 		// An explicit reserve is the budget.
 		[200_000, fixed(250_000, { reserveTokens: 50_000 }), 150_000],
-		[200_000, fixed(180_000, { reserveTokens: 50_000 }), 180_000],
+		[200_000, fixed(180_000, { reserveTokens: 50_000 }), 150_000],
 		// Small windows fall back to the 15% reserve: floor(16385 * 0.15) = 2,457, not the default 16,384.
 		[16_385, fixed(20_000), 13_928],
 		[16_385, fixed(10_000), 10_000],
@@ -48,5 +49,34 @@ describe("fixed compaction trigger near the window", () => {
 		expect(resolveBudgetReserveTokens(16_385, fixed(20_000))).toBe(2_457);
 		expect(shouldCompact(budget, window, fixed(300_000))).toBe(false);
 		expect(shouldCompact(budget + 1, window, fixed(300_000))).toBe(true);
+		// The same budget the reserve-based default compacts at.
+		expect(resolveThresholdTokens(window, fixed(-1))).toBe(budget);
+	});
+
+	// Soft-cap contract (workflow): a fixed trigger below the usable budget is
+	// exact; one inside the reserve clamps to the usable budget so a soft trigger
+	// never bypasses the hard capacity reserve.
+	it("keeps a trigger below the usable budget exact and clamps one inside the reserve", () => {
+		expect(resolveThresholdTokens(window, fixed(window - 1))).toBe(budget);
+		expect(resolveThresholdTokens(window, fixed(budget + 1))).toBe(budget);
+		expect(resolveThresholdTokens(window, fixed(budget - 1))).toBe(budget - 1);
+		expect(resolveThresholdTokens(window, fixed(100_000))).toBe(100_000);
+		expect(resolveThresholdTokens(1_000_000, fixed(300_000))).toBe(300_000);
+	});
+
+	it("uses an explicit reserve as the budget", () => {
+		expect(resolveThresholdTokens(200_000, fixed(250_000, { reserveTokens: 50_000 }))).toBe(150_000);
+		expect(resolveThresholdTokens(200_000, fixed(180_000, { reserveTokens: 50_000 }))).toBe(150_000);
+		expect(resolveThresholdTokens(200_000, fixed(120_000, { reserveTokens: 50_000 }))).toBe(120_000);
+	});
+
+	it("falls back to the 15% reserve on small windows", () => {
+		// The default 16,384 reserve would leave a 16,385 window one token; floor(16385 * 0.15) = 2,457 applies.
+		expect(resolveBudgetReserveTokens(16_385, fixed(20_000))).toBe(2_457);
+		expect(resolveThresholdTokens(16_385, fixed(20_000))).toBe(13_928);
+		expect(resolveThresholdTokens(16_385, fixed(10_000))).toBe(10_000);
+		// Degenerate windows stay strictly below the window and never go negative.
+		expect(resolveThresholdTokens(2, fixed(5))).toBe(1);
+		expect(resolveThresholdTokens(1, fixed(5))).toBe(0);
 	});
 });

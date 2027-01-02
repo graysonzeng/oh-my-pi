@@ -22,6 +22,7 @@ describe("advisor watchdog prompt discovery", () => {
 		const watchdogContent = "Watchdog rule: Watch out for cheating on edits.";
 		fs.writeFileSync(path.join(cwd, "WATCHDOG.md"), watchdogContent, "utf8");
 		const settings = Settings.isolated({ "advisor.enabled": true });
+		settings.override("advisor.allowSameModel", true);
 		settings.setModelRole("advisor", "openai/gpt-4o-mini");
 
 		const authStorage = createInMemoryAuthStorage();

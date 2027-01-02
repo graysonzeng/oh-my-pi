@@ -18,7 +18,13 @@ import {
 	type EvictedJob,
 } from "./job-manager";
 
-import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from "../session/async-job-delivery";
+import {
+	renderStructuredJson,
+	settledTaskDeliveryFields,
+	structuredStatusLabel,
+	taskAgentHandles,
+	taskToolCallIdFromJob,
+} from "../session/async-job-delivery";
 import { AGENT_KILL_LABEL, type InterruptReason } from "../session/messages";
 import type { StructuredSubagentOutput } from "../task/task-details";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
@@ -213,10 +219,19 @@ interface TrackedJobLike {
 	structured?: StructuredSubagentOutput;
 	/** See {@link AsyncJob.agentOutputPublished}. */
 	agentOutputPublished?: boolean;
+	/** Registry agent id when the manager disambiguated a colliding job id. */
+	agentId?: string;
+	/** Originating parent `task` tool call id when the spawn recorded one. */
+	taskToolCallId?: string;
 }
 
-export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live = false): JobSnapshot[] {
-	return readJobs(session, jobs, live).map(job => job.snapshot);
+export function snapshotJobs(
+	session: ToolSession,
+	jobs: TrackedJobLike[],
+	live = false,
+	options: { includeResults?: boolean } = {},
+): JobSnapshot[] {
+	return readJobs(session, jobs, live, options).map(job => job.snapshot);
 }
 
 /**
@@ -227,6 +242,7 @@ function readJobs(
 	session: ToolSession,
 	jobs: TrackedJobLike[],
 	live: boolean,
+	options: { includeResults?: boolean } = {},
 ): { snapshot: JobSnapshot; images: ImageContent[] }[] {
 	const now = Date.now();
 	return jobs.map(j => {
@@ -283,6 +299,16 @@ function readJobs(
 		const running = current ? stillRunning(current) : latest.status === "running";
 		const widget = current ? session.asyncJobManager?.widgets?.view(current) : undefined;
 		const step = shellStep(current?.process?.trace?.());
+		const settled =
+			latest.type === "task"
+				? settledTaskDeliveryFields({
+						id: latest.id,
+						agentId: current?.agentId ?? latest.agentId,
+						label: latest.label,
+						latestDetails: latest.latestDetails,
+					})
+				: {};
+		const taskToolCallId = latest.type === "task" ? taskToolCallIdFromJob(latest) : undefined;
 		const snapshot: JobSnapshot = {
 			id: latest.id,
 			type: latest.type,
@@ -306,12 +332,24 @@ function readJobs(
 			...(contextWindow !== undefined && running ? { contextWindow } : {}),
 			...(retry && running ? { retry } : {}),
 			...(widget ? { widget } : {}),
-			...(!resultConsumed && latest.resultText ? { resultText: latest.resultText } : {}),
-			...(!resultConsumed && latest.errorText ? { errorText: latest.errorText } : {}),
-			...(!resultConsumed && latest.latestDetails?.meta ? { meta: latest.latestDetails.meta } : {}),
-			...(!resultConsumed && latest.structured ? { structured: latest.structured } : {}),
-			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
+			...(!resultConsumed && options.includeResults !== false && latest.resultText
+				? { resultText: latest.resultText }
+				: {}),
+			...(!resultConsumed && options.includeResults !== false && latest.errorText
+				? { errorText: latest.errorText }
+				: {}),
+			...((options.includeResults === false || !resultConsumed) && latest.latestDetails?.meta
+				? { meta: latest.latestDetails.meta }
+				: {}),
+			...(!resultConsumed && options.includeResults !== false && latest.structured
+				? { structured: latest.structured }
+				: {}),
+			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.agentId ?? latest.id } : {}),
 			...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
+			...(settled.completionKind ? { completionKind: settled.completionKind } : {}),
+			...(settled.spawnQueueMs !== undefined ? { spawnQueueMs: settled.spawnQueueMs } : {}),
+			...(settled.requestPhaseQueueMs !== undefined ? { requestPhaseQueueMs: settled.requestPhaseQueueMs } : {}),
+			...(taskToolCallId ? { taskToolCallId } : {}),
 		};
 		return { snapshot, images: (!resultConsumed && latest.latestDetails?.images) || [] };
 	});

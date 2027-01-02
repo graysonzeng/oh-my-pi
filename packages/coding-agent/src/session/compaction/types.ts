@@ -11,7 +11,24 @@
 export const SHAKE_DELTA_TYPE = "shake-delta-v1";
 
 /** Every selectable compaction method across `compaction.methodOrder`, `compaction.idleMethodOrder`, and `/compact <mode>`. */
-export type CompactionMethod = "remote" | "snapcompact" | "handoff" | "soft" | "spotlight" | "shake" | "smolscan";
+export type CompactionMethod =
+	| "structured"
+	| "remote"
+	| "snapcompact"
+	| "handoff"
+	| "soft"
+	| "spotlight"
+	| "shake"
+	| "smolscan";
+
+/**
+ * Methods that run through the checkpoint engine's compact/prepare pipeline.
+ * `structured` is deliberately excluded: its preparation and commit are owned
+ * entirely by SessionMaintenance via the structured-compaction module, and it
+ * must never reach `compact()`/`prepareCompaction()` — the engine methods are
+ * separated at the type level so any accidental dispatch fails to compile.
+ */
+export type EngineCompactionMethod = Exclude<CompactionMethod, "structured">;
 
 /** Subcommand selecting a one-off compaction mode for manual `/compact`. */
 export type CompactMode = CompactionMethod;
@@ -27,7 +44,8 @@ export type AutoCompactionAction =
 	| "shake"
 	| "spotlight"
 	| "smolscan"
-	| "snapcompact";
+	| "snapcompact"
+	| "structured";
 
 /** Per-invocation ordered methods merged over `compaction.methodOrder` for one manual run. */
 export interface CompactionOverride {
@@ -54,8 +72,8 @@ export interface CompactionMethodDef {
 	readonly requiresWarmPrefix: boolean;
 	/** Event action name used in `auto_compaction_start` / `auto_compaction_end`. */
 	readonly autoAction: AutoCompactionAction;
-	/** Engine strategy mapped onto `EngineCompactionSettings.strategy`. */
-	readonly engineStrategy: "context-full" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
+	/** Engine strategy mapped onto `EngineCompactionSettings.strategy`; omitted for `structured`, which never enters the checkpoint engine. */
+	readonly engineStrategy?: "context-full" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 	/** Prepare the summary without interrupting the live turn. */
 	readonly background?: boolean;
 	/** True when trailing focus text is meaningless and rejected by `/compact <mode> <text>`. */
@@ -79,6 +97,11 @@ export interface CompactionAvailabilityContext {
 	 * ({@link spotlightSessionAccess}). Omitted defaults to `true` (pure static checks).
 	 */
 	spotlightAvailable?: boolean;
+	/**
+	 * Whether structured compaction's recovery tool is available in the session.
+	 * Omitted defaults to `true` (pure static checks).
+	 */
+	structuredAvailable?: boolean;
 }
 
 /** Reason a deferred pre-prompt idle compaction will fire on the next user turn. */

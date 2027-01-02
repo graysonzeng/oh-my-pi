@@ -795,7 +795,7 @@ describe("ACP session titles", () => {
 			say(session, "Before.");
 			await session.sessionManager.flush();
 			const leaf = session.sessionManager.getEntries().at(-1)!.id;
-			await session.switchSession(session.sessionManager.createBranchedSession(leaf)!);
+			await session.switchSession((await session.sessionManager.createBranchedSession(leaf))!);
 			say(session, "Branched.");
 			const branched = session.sessionId;
 			expect(branched).not.toBe(sessionId);

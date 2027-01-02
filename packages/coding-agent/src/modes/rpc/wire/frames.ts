@@ -72,6 +72,10 @@ export const frameDefs = {
 		index: "number.integer",
 		"detached?": doc("boolean", "The subagent runs as a detached background job."),
 		"createdAt?": doc("number.integer", "Original agent creation time in Unix milliseconds, shared by all turns."),
+		"completionKind?": doc(
+			"'completed' | 'budget_stop' | 'timeout' | 'hard_abort'",
+			"How a settled subagent ended, when it did not complete normally.",
+		),
 	},
 	SubagentProgressPayload: {
 		index: "number.integer",

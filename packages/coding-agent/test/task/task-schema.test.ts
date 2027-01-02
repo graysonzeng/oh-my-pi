@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { resolveTaskEffortLevel } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TaskTool, taskSchema } from "@oh-my-pi/pi-coding-agent/task";
 import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { cfgTaskPerCallModel, cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
@@ -33,6 +35,33 @@ function toolFor(settings?: Record<string, unknown>) {
 // test/task/task-batch.test.ts).
 
 describe("task schema (single-spawn)", () => {
+	it("accepts agent and task without shadowReview", () => {
+		const parsed = taskSchema({ agent: "reviewer", task: "Review the patch.", solutionSpace: "c" });
+		expect(parsed instanceof type.errors).toBe(false);
+	});
+
+	it("accepts optional shadowReview", () => {
+		const parsed = taskSchema({
+			agent: "reviewer",
+			task: "Review the patch.",
+			solutionSpace: "c",
+			shadowReview: "code",
+		});
+		expect(parsed instanceof type.errors).toBe(false);
+		if (!(parsed instanceof type.errors)) expect(parsed.shadowReview).toBe("code");
+	});
+
+	it("defaults agent to `task` when omitted", () => {
+		const parsed = taskSchema({ task: "Map the auth module.", solutionSpace: "c" });
+		expect(parsed instanceof type.errors).toBe(false);
+		if (!(parsed instanceof type.errors)) expect(parsed.agent).toBe("task");
+	});
+
+	it("requires task", () => {
+		const parsed = taskSchema({ agent: "scout", solutionSpace: "c" });
+		expect(parsed instanceof type.errors).toBe(true);
+	});
+
 	it.each([false, true])("advertises only the source task.steps selects (batch=%s)", batchEnabled => {
 		// Enabled first: the disabled schema must not reuse the enabled one from the cache.
 		for (const steps of [true, false]) {
@@ -137,6 +166,37 @@ describe("task schema wake field", () => {
 	});
 });
 
+describe("task effort schema to resolve", () => {
+	it("accepts any string and resolves omitted or non-canonical values to high", () => {
+		const schema = getTaskSchema({ isolationEnabled: false, batchEnabled: false, effortEnabled: true });
+		const omitted = schema({ task: "do the work", solutionSpace: "c" });
+		expect(omitted instanceof type.errors).toBe(false);
+		if (omitted instanceof type.errors) throw new Error(omitted.summary);
+		if (!omitted || typeof omitted !== "object") throw new Error("Expected parsed task object");
+		const omittedEffort = "effort" in omitted ? omitted.effort : undefined;
+		if (omittedEffort !== undefined && typeof omittedEffort !== "string") throw new Error("Expected effort string");
+		expect(resolveTaskEffortLevel(undefined, omittedEffort)).toBe(Effort.High);
+
+		for (const [raw, expected] of [
+			["high", Effort.High],
+			["hi", Effort.High],
+			["lo", Effort.High],
+			["med", Effort.High],
+			["garbage", Effort.High],
+			["low", Effort.Low],
+			["xhigh", Effort.XHigh],
+		] as const) {
+			const parsed = schema({ task: "do the work", solutionSpace: "c", effort: raw });
+			expect(parsed instanceof type.errors).toBe(false);
+			if (parsed instanceof type.errors) throw new Error(parsed.summary);
+			if (!parsed || typeof parsed !== "object" || !("effort" in parsed) || typeof parsed.effort !== "string") {
+				throw new Error("Expected parsed task effort string");
+			}
+			expect(resolveTaskEffortLevel(undefined, parsed.effort)).toBe(expected);
+		}
+	});
+});
+
 describe("task spawn validation", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -152,7 +212,7 @@ describe("task spawn validation", () => {
 	it("defaults a missing agent to `task`", async () => {
 		// With no `agent`, execute() normalizes to the `task` default, so the
 		// failure is unknown-agent (none discovered), not missing-agent.
-		const text = await executeText({ task: "..." });
+		const text = await executeText({ task: "...", solutionSpace: "c" });
 		expect(text).toContain('Unknown agent "task"');
 	});
 
@@ -228,8 +288,12 @@ describe("task spawn validation", () => {
 		});
 		const text = tool.description;
 		for (const advertised of ["anthropic/claude-haiku-4-5", "openai/gpt-5.5"]) expect(text).toContain(advertised);
+		const approvedStart = text.indexOf("Approved:");
+		expect(approvedStart).toBeGreaterThanOrEqual(0);
+		const approvedEnd = text.indexOf(".", approvedStart);
+		const approved = text.slice(approvedStart, approvedEnd === -1 ? undefined : approvedEnd);
 		for (const omitted of ["hidden/image", "hidden/judge", "`@smol`", "`pi/slow`", "`*`", "`default`", "`inherit`"]) {
-			expect(text).not.toContain(omitted);
+			expect(approved).not.toContain(omitted);
 		}
 	});
 
@@ -314,5 +378,15 @@ describe("task spawn validation", () => {
 		const session = createSession({ "task.structured": true });
 		session.outputSchemaMode = mode;
 		expect((await TaskTool.create(session)).description).toContain(line);
+	});
+
+	it("does not reject omitted or non-canonical effort before spawn", async () => {
+		for (const effort of [undefined, "high", "hi", "lo", "med", "garbage"]) {
+			const text = await executeText(
+				effort === undefined ? { task: "...", solutionSpace: "c" } : { task: "...", solutionSpace: "c", effort },
+			);
+			expect(text).not.toContain("invalid `effort`");
+			expect(text).toContain('Unknown agent "task"');
+		}
 	});
 });

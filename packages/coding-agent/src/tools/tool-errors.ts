@@ -1,8 +1,12 @@
+import type { ToolErrorMetadata } from "@oh-my-pi/pi-agent-core";
+
+export type ToolErrorContext = Record<string, unknown> & Partial<ToolErrorMetadata>;
+
 /** Structured tool failure shared by selector parsing and host tool execution. */
 export class ToolError extends Error {
 	constructor(
 		message: string,
-		readonly context?: Record<string, unknown>,
+		readonly context?: ToolErrorContext,
 	) {
 		super(message);
 		this.name = "ToolError";

@@ -188,6 +188,66 @@ function normalizeInFlightLimit(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.max(1, Math.floor(value)) : undefined;
 }
 
+/**
+ * Read-only occupancy for D8 limiter attribution.
+ * Counts active in-process slots for `provider`; capacity comes from the
+ * configured limit or the auth rule's plan cap.
+ */
+export async function snapshotProviderInFlightOccupancy(
+	provider: string,
+): Promise<{ inFlight: number; capacity: number } | null> {
+	const capacity = resolveProviderInFlightLimit(provider, authPolicyFor(provider)?.maxInFlight);
+	if (capacity === undefined) return null;
+	const sharedPrefix = `shared:${provider}:`;
+	let inFlight = 0;
+	for (const [lane, slots] of localSlots) {
+		if (lane === provider || lane.startsWith(sharedPrefix)) {
+			inFlight += slots.running;
+		}
+	}
+	return { inFlight, capacity };
+}
+
+/**
+ * Snapshot every configured provider's in-flight occupancy.
+ * Does NOT sum capacities across providers (that masks local saturation:
+ * 4/4 + 0/4 must not look like 4/8 idle). Reports the worst-saturated
+ * provider's occupancy so blocking reflects any local saturation.
+ */
+export async function snapshotConfiguredProviderInFlightOccupancy(): Promise<{
+	inFlight: number;
+	capacity: number;
+	providers: number;
+	/** True when any sampled provider is at/over capacity. */
+	anyBlocking: boolean;
+	saturatedProviders: string[];
+} | null> {
+	const providers = Object.keys(configuredProviderMaxInFlightRequests);
+	if (providers.length === 0) return null;
+	let counted = 0;
+	let worst: { inFlight: number; capacity: number; score: number } | null = null;
+	const saturatedProviders: string[] = [];
+	for (const provider of providers) {
+		const snap = await snapshotProviderInFlightOccupancy(provider);
+		if (!snap) continue;
+		counted++;
+		const unlimited = !Number.isFinite(snap.capacity) || snap.capacity <= 0;
+		const score = unlimited ? 0 : snap.inFlight / snap.capacity;
+		if (!unlimited && snap.inFlight >= snap.capacity) saturatedProviders.push(provider);
+		if (!worst || score > worst.score) {
+			worst = { inFlight: snap.inFlight, capacity: snap.capacity, score };
+		}
+	}
+	if (counted === 0 || !worst) return null;
+	return {
+		inFlight: worst.inFlight,
+		capacity: worst.capacity,
+		providers: counted,
+		anyBlocking: saturatedProviders.length > 0,
+		saturatedProviders,
+	};
+}
+
 /** The settings entry for `provider`, capped by its auth rule's plan ceiling when one is declared. */
 function resolveProviderInFlightLimit(
 	provider: string,

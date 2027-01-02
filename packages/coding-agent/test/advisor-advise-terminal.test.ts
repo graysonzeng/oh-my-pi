@@ -156,6 +156,7 @@ describe("advisor silent review on Gemini", () => {
 			advisorStreamFn,
 		});
 		try {
+			session.settings.override("advisor.allowSameModel", true);
 			session.settings.setModelRole("advisor", "google/gemini-3.6-flash");
 			expect(session.setAdvisorEnabled(true)).toBe(true);
 			const advisor = session.getAdvisorAgent();

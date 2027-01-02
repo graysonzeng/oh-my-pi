@@ -51,6 +51,8 @@ interface AsyncSessionOptions {
 	passive?: boolean;
 	/** A job still running when the run is held open: passive (`holdsRun: false`) or holding the run. */
 	runningJob?: { holdsRun: boolean };
+	/** Text of the plain assistant reaction the job injects after settling. */
+	reactionText?: string;
 }
 
 /**
@@ -99,7 +101,7 @@ function createAsyncSession(
 				timestamp: Date.now(),
 			},
 		} as AgentSessionEvent);
-		const reaction = assistantStop("The background build failed after I yielded.");
+		const reaction = assistantStop(options.reactionText ?? "The background build failed after I yielded.");
 		state.messages.push(reaction);
 		emit({ type: "message_end", message: reaction } as AgentSessionEvent);
 	};
@@ -186,35 +188,22 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		AsyncJobManager.resetForTests();
 	});
 
-	it("parks a pending yield, injects the result, and completes on the fresh yield", async () => {
+	it("parks a pending yield, injects the result, and completes on the fresh post-async response", async () => {
 		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
 			if (promptIndex === 1) {
-				// Terminal yield while the background job is still running.
 				h.emitTerminalYield({ report: "STALE: build passing (job still running)" });
 				return;
 			}
-			if (promptIndex === 2) {
-				// Async-pending notice: the model stands by. The job then
-				// finishes while the barrier waits for the run to end.
-				return;
-			}
-			// Reminder ladder after the async-result invalidated the yield:
-			// submit the fresh yield that accounts for the job outcome.
-			h.emitTerminalYield({ report: "FRESH: build failed, see job-1" });
+			if (promptIndex === 2) return;
 		});
 
 		const result = await runChild(harness, "quiescence-fresh-yield");
 
-		// Run did not terminate on the parked yield: the barrier noticed, the
-		// run ended once the job delivered, and the ladder demanded exactly one
-		// more prompt.
-		expect(harness.prompts).toHaveLength(3);
+		expect(harness.prompts).toHaveLength(2);
 		expect(harness.runEndWaits()).toBe(1);
-		// The parked yield stopped the turn without killing the run.
 		expect(harness.abortCalls()).toBeGreaterThanOrEqual(1);
-		// The fresh yield — not the stale one — is the result of record.
 		expect(result.exitCode).toBe(0);
-		expect(result.output).toContain("FRESH: build failed");
+		expect(result.output).toContain("The background build failed after I yielded.");
 		expect(result.output).not.toContain("STALE");
 	});
 
@@ -270,23 +259,63 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		expect(result.output).toContain("FIRST: build started");
 	});
 
-	it("fails the run when the model never refreshes the superseded yield", async () => {
+	it("rejects a schema-bound review whose only post-async response is malformed", async () => {
+		const harness = createAsyncSession(
+			({ promptIndex, harness: h }) => {
+				if (promptIndex === 1) h.emitTerminalYield({ report: "STALE: build passing (job still running)" });
+			},
+			{ reactionText: JSON.stringify({ verdict: "needs_revision" }) },
+		);
+
+		const result = await runChild(harness, "quiescence-malformed-schema", {
+			outputSchema: {
+				type: "object",
+				properties: { approved: { type: "boolean" } },
+				required: ["approved"],
+			},
+		});
+
+		expect(harness.prompts).toHaveLength(2);
+		expect(harness.runEndWaits()).toBe(1);
+		expect(result.exitCode).toBe(1);
+		expect(result.structuredOutput?.status).not.toBe("valid");
+		expect(result.output).not.toContain("STALE");
+		expect(result.output).toContain("needs_revision");
+	});
+
+	it("fails without a fresh post-async response instead of reusing the superseded yield", async () => {
+		const harness = createAsyncSession(
+			({ promptIndex, harness: h }) => {
+				if (promptIndex === 1) h.emitTerminalYield({ report: "STALE: build passing (job still running)" });
+			},
+			{ reactionText: "" },
+		);
+
+		const result = await runChild(harness, "quiescence-no-fresh-response");
+
+		expect(harness.prompts).toHaveLength(2);
+		expect(harness.runEndWaits()).toBe(1);
+		expect(result.exitCode).toBe(1);
+		expect(result.structuredOutput?.status).not.toBe("valid");
+		expect(result.output).not.toContain("STALE");
+	});
+
+	it("surfaces caller abort while parked on pending async work as an abort, not success", async () => {
+		const abortController = new AbortController();
 		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
 			if (promptIndex === 1) {
 				h.emitTerminalYield({ report: "STALE: build passing (job still running)" });
+				return;
 			}
-			// Notice and every reminder: the model never yields again.
+			if (promptIndex === 2) abortController.abort(new Error("caller cancelled while parked"));
 		});
 
-		const result = await runChild(harness, "quiescence-stale-refusal");
+		const result = await runChild(harness, "quiescence-parked-cancel", { signal: abortController.signal });
 
-		// task + notice + full reminder ladder (3).
-		expect(harness.prompts).toHaveLength(5);
-		// Stale payload must not read as success; it ships only as failed-run
-		// salvage with an explicit reason.
 		expect(result.exitCode).toBe(1);
-		expect(result.error).toContain("refreshed yield");
-		expect(result.output).toContain("STALE: build passing");
+		expect(result.aborted).toBe(true);
+		expect(result.completionKind).toBe("hard_abort");
+		expect(result.error).toMatch(/cancelled while parked|cancel/i);
 	});
 
 	it.each([

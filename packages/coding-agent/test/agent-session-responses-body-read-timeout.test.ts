@@ -139,6 +139,9 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 			settings: {
 				"compaction.enabled": true,
 				"compaction.methodOrder": ["shake"],
+				// Workflow defaults the trigger to 60% of the window, which would shake the
+				// seeded history before the first request; keep the upstream usable-window trigger.
+				"compaction.thresholdPercent": -1,
 				"retry.maxRetries": 10,
 				"retry.baseDelayMs": 1,
 				...options.settings,

@@ -79,4 +79,23 @@ describe("MCP config discovery", () => {
 		});
 		expect(servers.get("markitdown")?.enabled).toBe(false);
 	});
+
+	test("preserves explicit lazy: true on standalone mcp.json servers", async () => {
+		const servers = await load("mcp-json", {
+			"mcp.json": {
+				slow: {
+					command: "npx",
+					args: ["-y", "some-mcp"],
+					lazy: true,
+					enabled: true,
+				},
+			},
+		});
+
+		const server = servers.get("slow");
+		expect(server).toBeDefined();
+		expect(server?.lazy).toBe(true);
+		expect(server?.enabled).toBe(true);
+		expect(server?.command).toBe("npx");
+	});
 });

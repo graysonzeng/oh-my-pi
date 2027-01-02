@@ -96,7 +96,7 @@ describe("settings worker mirror", () => {
 
 		expect(await probe("keepGlobal")).toBe(true);
 		expect(await probe("globalProxyCwd")).toBe(path.normalize(cwd));
-		expect(await probe("get", "global", THRESHOLD)).toBe(-1);
+		expect(await probe("get", "global", THRESHOLD)).toBe(60);
 		await probe("listen", "global", THRESHOLD);
 
 		cfgCompactionThresholdPercent.set(global, 40);
@@ -136,15 +136,15 @@ describe("settings worker mirror", () => {
 		await probe("listen", "child", THRESHOLD);
 		await probe("listen", "pinned", THRESHOLD);
 
-		cfgCompactionThresholdPercent.set(parent, 60);
+		cfgCompactionThresholdPercent.set(parent, 50);
 		await pushes();
-		expect(await probe("get", "child", THRESHOLD)).toBe(60);
+		expect(await probe("get", "child", THRESHOLD)).toBe(50);
 		expect(await probe("get", "pinned", THRESHOLD)).toBe(20);
-		expect(await probe("events")).toEqual(["child=60"]);
+		expect(await probe("events")).toEqual(["child=50"]);
 
 		// Writes on a worker-created overlay stay local to the worker.
 		expect(await probe("set", "child", THRESHOLD, 10)).toBe(10);
-		expect(cfgCompactionThresholdPercent.get(parent)).toBe(60);
+		expect(cfgCompactionThresholdPercent.get(parent)).toBe(50);
 
 		// A main overlay mirrors as an overlay of its parent's mirror: own layers pin, the rest reads through.
 		const pinnedOnMain = parent.overlay({ [THRESHOLD]: 25 }, { derived: true });

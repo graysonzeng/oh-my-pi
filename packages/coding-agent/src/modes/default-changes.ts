@@ -15,7 +15,9 @@
 import { getSeenDefaultsPath, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { AnySetting, Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
-import { cfgCompactionMethodOrder } from "../session/context-settings";
+import { cfgCompactionMethodOrder, cfgCompactionThresholdPercent } from "../session/context-settings";
+import { cfgTaskMaxRuntimeMs } from "../task/settings";
+import { cfgStatusLineContextLine } from "../modes/settings";
 import { cfgSteeringTarget } from "./settings";
 
 /**
@@ -97,6 +99,18 @@ export const DEFAULT_CHANGES: readonly DefaultChange[] = [
 	}),
 	changed(cfgCompactionMethodOrder, ["remote", "snapcompact", "handoff", "spotlight", "shake", "smolscan", "soft"], {
 		unannounced: "Only swaps two fallback methods; whoever set an order chose it deliberately and keeps it.",
+	}),
+	changed(cfgCompactionMethodOrder, ["remote", "handoff", "snapcompact", "spotlight", "shake", "smolscan", "soft"], {
+		unannounced: "Workflow fork defaults to structured compaction first.",
+	}),
+	changed(cfgCompactionThresholdPercent, -1, {
+		unannounced: "Workflow fork defaults to 60% soft compaction threshold.",
+	}),
+	changed(cfgStatusLineContextLine, "embedded", {
+		unannounced: "Workflow fork defaults to annotated status line context.",
+	}),
+	changed(cfgTaskMaxRuntimeMs, 0, {
+		unannounced: "Workflow fork defaults to 60-minute subagent wall-clock cap.",
 	}),
 ];
 

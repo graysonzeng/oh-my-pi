@@ -354,6 +354,25 @@ function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
 }
 
 /**
+ * Artifacts dirs for the session-scoped lineage roots: each ancestor session
+ * file strips its `.jsonl` suffix to its artifacts dir (matching
+ * `artifactsDirectoryFor`). Ordered nearest-first; duplicates collapse.
+ */
+function artifactsDirsFromLineage(context: ResolveContext | undefined): string[] {
+	const dirs: string[] = [];
+	const addDir = (dir: string | null | undefined) => {
+		if (!dir) return;
+		if (!dirs.includes(dir)) dirs.push(dir);
+	};
+	const lineage = context?.lineage;
+	if (lineage?.currentSessionFile) addDir(lineage.currentSessionFile.slice(0, -6));
+	for (const root of lineage?.lineageRoots ?? []) {
+		addDir(root.canonicalPath.slice(0, -6));
+	}
+	return dirs;
+}
+
+/**
  * Handler for agent:// URLs.
  *
  * Resolves output IDs like "reviewer_0" to their artifact files,
@@ -769,8 +788,15 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			? await ensurePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
 		const preferredDir = root?.slice(0, -6);
-		if (!storage) return { dirs: artifactsDirsFromRegistry({ preferredDir }), root };
-		const dirs = new Set<string>();
+		const lineageDirs = artifactsDirsFromLineage(context);
+		if (!storage) {
+			const merged = [...lineageDirs];
+			for (const dir of artifactsDirsFromRegistry({ preferredDir })) {
+				if (!merged.includes(dir)) merged.push(dir);
+			}
+			return { dirs: merged, root };
+		}
+		const dirs = new Set<string>(lineageDirs);
 		if (preferredDir) dirs.add(preferredDir);
 		for (const ref of registry.list()) {
 			if (ref.kind === "sub" && ref.sessionFile && isTranscriptRefInScope(ref, root, storage)) {

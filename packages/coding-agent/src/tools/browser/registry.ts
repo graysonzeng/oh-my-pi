@@ -27,6 +27,7 @@ import {
 	type StealthState,
 } from "./launch";
 import { reapOrphanSharedTargets, type SharedTargetScope } from "./orphan-registry";
+import { leaseOwnedApp, ownedProfileDir } from "./owned-app";
 import type { RelayKind } from "./relay/kind";
 import { canRunRelayNativeHostLauncher, relayNativeHostLauncher } from "./relay/native-host-manifest";
 import {
@@ -48,6 +49,8 @@ export type PuppeteerBrowserKind =
 			headless: boolean;
 			/** Process-local launch flag; shared browsers use the tab-scoped CDP override instead. */
 			insecure?: boolean;
+			/** Workflow/compiled-binary: allow file:// access for this launch. */
+			allowFileAccess?: boolean;
 	  }
 	| { kind: "spawned"; path: string; args?: string[] }
 	| { kind: "connected"; cdpUrl: string }
@@ -408,6 +411,8 @@ async function openSpawnedHandle(
 	const adopted = await adoptParkedSpawnedApp(kind, browserKey(kind));
 	if (adopted) return adopted;
 	const appArgs = kind.args ?? [];
+	const ownedProfile = ownedProfileDir(appArgs);
+	if (ownedProfile) await leaseOwnedApp(exe, ownedProfile);
 	const reused = await findReusableCdp(exe, { signal: opts.signal, appArgs });
 	let cdpUrl: string;
 	let pid: number;
@@ -472,7 +477,9 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 			// Every real omp process (anything with a CLI worker host) MUST use the project-shared daemon-supervised
 			// Chromium: per-process launches produced launch storms and orphaned process trees. The process-local launch
 			// survives only for hosts that cannot spawn the omp daemon (bun test, SDK embedding without a CLI entry).
-			if (isCompiledBinary() || workerHostEntry() !== null) return await openSharedHeadlessHandle(kind, opts);
+			if ((isCompiledBinary() || workerHostEntry() !== null) && !kind.allowFileAccess) {
+				return await openSharedHeadlessHandle(kind, opts);
+			}
 			const { browser, wsEndpoint, userDataDir } = await launchHeadlessBrowser({
 				headless: kind.headless,
 				viewport: opts.viewport,

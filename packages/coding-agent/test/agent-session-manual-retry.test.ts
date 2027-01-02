@@ -396,7 +396,8 @@ describe("AgentSession manual retry", () => {
 		expect(original.agent.state.messages.findLast(isAssistant)?.stopReason).toBe("error");
 
 		const reopenedManager = SessionManager.inMemory();
-		reopenedManager.restoreState(sessionManager.captureState());
+		await reopenedManager.restoreState(sessionManager.captureState());
+		await original.dispose();
 		// The failed tool-call turn AND its synthetic tool result both leave provider
 		// context: a stranded tool result with no tool_use is rejected by converters.
 		const restoredMessages = reopenedManager.buildSessionContext().messages;

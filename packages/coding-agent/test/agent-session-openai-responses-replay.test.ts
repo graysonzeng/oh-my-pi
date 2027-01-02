@@ -160,9 +160,9 @@ function expectPreserved(message: AssistantMessage): void {
 	expect(thinkingSignature(message)).toBeUndefined();
 }
 
-async function persist(dir: string, populate: (sm: SessionManager) => void): Promise<string> {
+async function persist(dir: string, populate: (sm: SessionManager) => void | Promise<void>): Promise<string> {
 	const sm = SessionManager.create(dir, dir);
-	populate(sm);
+	await populate(sm);
 	await sm.flush();
 	const file = sm.getSessionFile();
 	if (!file) throw new Error("Expected persisted session file");
@@ -235,7 +235,7 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		return session;
 	}
 
-	async function resume(populate: (sm: SessionManager) => void, model: Model = openaiModel) {
+	async function resume(populate: (sm: SessionManager) => void | Promise<void>, model: Model = openaiModel) {
 		const dir = tmp();
 		const file = await persist(dir, populate);
 		return { file, dir, session: await start(dir, await SessionManager.open(file, dir), model) };
@@ -422,7 +422,9 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 
 	it("preserves codex assistant replay metadata for direct SessionManager.open consumers", async () => {
 		const dir = tmp();
-		const file = await persist(dir, sm => appendStaleTurn(sm, "Codex assistant snapshot", codexModel));
+		const file = await persist(dir, sm => {
+			appendStaleTurn(sm, "Codex assistant snapshot", codexModel);
+		});
 
 		const opened = await SessionManager.open(file, dir);
 		expectPreserved(persisted(opened, "assistant", "Codex assistant snapshot"));
@@ -601,13 +603,13 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 
 	it("does not reintroduce stale assistant replay metadata when navigating to another branch after load sanitization", async () => {
 		let archivedLeaf = "";
-		const { session } = await resume(sm => {
+		const { session } = await resume(async sm => {
 			const rootId = sm.appendMessage({ role: "user", content: "Root", timestamp: Date.now() });
 			const mainId = sm.appendMessage(reply(openaiModel, "Main branch"));
-			sm.branch(rootId);
+			await sm.branch(rootId);
 			sm.appendMessage({ role: "user", content: "Archived branch", timestamp: Date.now() });
 			archivedLeaf = appendStaleTurn(sm, "Archived branch assistant");
-			sm.branch(mainId);
+			await sm.branch(mainId);
 			sm.appendMessage({ role: "user", content: "Active branch leaf", timestamp: Date.now() });
 		});
 

@@ -1126,6 +1126,8 @@ export class MCPManager implements MCPManagerApi {
 
 		// Prepare connection tasks
 		const connectionTasks: ConnectionTask[] = [];
+		/** Servers with `lazy: true` — config kept, no transport at startup. */
+		const lazyServers: Array<{ name: string; config: MCPServerConfig }> = [];
 
 		for (const [name, config] of Object.entries(configs)) {
 			this.#startupServers.add(name);
@@ -1153,11 +1155,10 @@ export class MCPManager implements MCPManagerApi {
 				continue;
 			}
 
-			statusServerNames.push(name);
-
 			// Validate config
 			const validationErrors = validateServerConfig(name, config);
 			if (validationErrors.length > 0) {
+				statusServerNames.push(name);
 				const message = validationErrors.join("; ");
 				errors.set(name, message);
 				validationFailures.push({ name, message });
@@ -1170,6 +1171,16 @@ export class MCPManager implements MCPManagerApi {
 			const connectionEpoch = this.#epoch;
 			const scope = this.#beginConnect(name);
 			const connectSignal = scope.signal;
+
+			// Explicit lazy: never open a transport at startup. Tools come from
+			// MCPToolCache as DeferredMCPTool; first execute (or manual reconnect)
+			// opens the real connection. Unrelated to tool loadMode/discoverable.
+			if (config.lazy === true) {
+				lazyServers.push({ name, config });
+				continue;
+			}
+
+			statusServerNames.push(name);
 
 			// Resolve auth config before connecting, but do so per-server in parallel.
 			const connectionPromise = (async () => {
@@ -1310,6 +1321,14 @@ export class MCPManager implements MCPManagerApi {
 			for (const { name, message } of validationFailures) {
 				notify(createMcpStartupFailure(name, message, sources[name]));
 			}
+		}
+
+		// Daemon-backed MCP host (19.8.4) already starts upstreams on demand;
+		// remove legacy workflow MCPToolCache/DeferredMCPTool mounting path.
+		if (lazyServers.length > 0) {
+			logger.debug("Ignoring legacy lazy MCP cache mount; daemon host starts upstreams on demand", {
+				servers: lazyServers.map(s => s.name),
+			});
 		}
 
 		if (connectionTasks.length > 0) {
@@ -1769,6 +1788,33 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/**
+	 * Ensure a server is connected, starting a single shared connect if needed.
+	 * Used by lazy DeferredMCPTool on first execute so concurrent calls reuse
+	 * one transport handshake.
+	 */
+	async ensureConnected(name: string): Promise<MCPServerConnection> {
+		try {
+			return await this.waitForConnection(name);
+		} catch {
+			// not connected / not pending
+		}
+
+		const config = this.#serverConfigs.get(name);
+		if (!config) {
+			throw new Error(`MCP server not connected: ${name}`);
+		}
+
+		// Reuse the reconnect path (manual) so concurrent callers share one
+		// attempt via #pendingReconnections and crash-breaker is not tripped
+		// by a deliberate first connect.
+		const connection = await this.reconnectServer(name, { manual: true });
+		if (!connection) {
+			throw new Error(`MCP server not connected: ${name}`);
+		}
+		return connection;
+	}
+
+	/**
 	 * Resolve auth and shell-command substitutions in config before connecting.
 	 * Pass `oauth: false` to skip OAuth credential injection (used by reauth's
 	 * unauthenticated probe, which must observe the server's bare 401).
@@ -1794,6 +1840,7 @@ export class MCPManager implements MCPManagerApi {
 				...this.#connections.keys(),
 				...this.#pendingConnections.keys(),
 				...this.#mounts.keys(),
+				...this.#serverConfigs.keys(),
 			]),
 		);
 	}
@@ -2436,8 +2483,8 @@ export class MCPManager implements MCPManagerApi {
 		connection.config = config;
 		if (source) connection._source = source;
 
-		// Bail out if the server was disconnected or the manager was reset
-		// while we were connecting (e.g. /mcp reload called disconnectAll).
+		// Bail out if this exact server definition was disconnected/replaced or
+		// the manager was reset while the transport handshake was in flight.
 		if (this.#serverConfigs.get(name) !== config || this.#epoch !== reconnectEpoch) {
 			this.#detachConnection(name, connection);
 			void disconnectServer(connection).catch(() => {});

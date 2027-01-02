@@ -46,6 +46,11 @@ import {
 	activityRowsFromProgress,
 } from "../../../modes/view-model/overlays/agent-activity";
 import {
+	formatAgentActionNeeds,
+	type HubActionQueueHints,
+	projectHubActionQueue,
+} from "../../../modes/view-model/overlays/agent-hub-action-queue";
+import {
 	type AgentMetrics,
 	type AggregateMetrics,
 	aggregateMetrics,
@@ -154,6 +159,11 @@ export interface AgentHubProps<T extends AgentRecordLike = AgentRecordLike> {
 	readonly initialSection?: AgentHubSection;
 	/** Whether the hub feeds observer progress into the live activity rows (default true). */
 	readonly manageActivityLive?: boolean;
+	/**
+	 * Optional host hints for the D6 action-queue projection (decision/auth/integrate/blocked).
+	 * View-only — does not schedule work.
+	 */
+	readonly actionHints?: () => HubActionQueueHints;
 	/** Terminal rows the hub may fill. */
 	readonly rows: Accessor<number>;
 	/** Focus the main view on an agent's live session (reviving it); absent: Enter opens its transcript. */
@@ -1012,6 +1022,19 @@ export function AgentHub<T extends AgentRecordLike>(
 					span(`${SEP}retry ${progress.retryState.attempt}/${progress.retryState.maxAttempts}`, "warning"),
 				);
 			facts.push({ k: "Current", v: value });
+		}
+		const needs = formatAgentActionNeeds(projectHubActionQueue(rows, props.actionHints?.() ?? {}), ref.id);
+		if (needs.length > 0) {
+			facts.push({
+				k: "Needs me",
+				v: needs
+					.slice(0, 4)
+					.flatMap((line, index) =>
+						index > 0
+							? [span(SEP, "dim"), span(sanitizeDisplaySingleLine(line), "warning")]
+							: [span(sanitizeDisplaySingleLine(line), "warning")],
+					),
+			});
 		}
 		facts.push({ k: "Usage", v: metrics ? metricsText(metrics, SEP) : [span("usage —", "dim")] });
 		facts.push({

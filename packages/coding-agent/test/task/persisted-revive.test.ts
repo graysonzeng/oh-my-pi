@@ -927,6 +927,97 @@ describe("persisted subagent revival", () => {
 		expect(() => direct(parentModel)).toThrow(/not approved/);
 	});
 
+	it("keeps read summarization false-only when reviving a bundled profile", async () => {
+		const cwd = makeTempDir();
+		const forcedFalseFile = await createPersistedSession(cwd, { readSummarize: false });
+		const declaredTrueFile = await createPersistedSession(cwd, { readSummarize: true });
+		const captured: Settings[] = [];
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			if (options?.settings) captured.push(options.settings);
+			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
+		});
+
+		const falseRef = createRef(forcedFalseFile);
+		await (
+			await reviverFor(cwd, falseRef, { settings: Settings.isolated({ "read.summarize.enabled": true }) })
+		)(falseRef);
+		const trueRef = createRef(declaredTrueFile);
+		await (
+			await reviverFor(cwd, trueRef, { settings: Settings.isolated({ "read.summarize.enabled": false }) })
+		)(trueRef);
+
+		expect(captured.map(settings => settings.get("read.summarize.enabled"))).toEqual([false, false]);
+	});
+
+	it("uses persisted performanceClass on a real wakeAgent stub and does not invent shadowReview", async () => {
+		const cwd = makeTempDir();
+		const files = await Promise.all(
+			(["task", "task", "reviewer", "scout"] as const).map(agent => createPersistedSession(cwd, { agent })),
+		);
+		const captured: CreateAgentSessionOptions[] = [];
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			if (options) captured.push(options);
+			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
+		});
+
+		const factory = createFactory(cwd);
+		for (const sessionFile of files) {
+			const ref = createRef(sessionFile);
+			const reviver = await factory(ref);
+			if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
+			await reviver(ref);
+		}
+
+		expect(captured.map(options => options.requireYieldTool)).toEqual([false, false, false, false]);
+	});
+
+	it("refreshes the completed artifact when a cold-revived subagent ends a wake turn with a valid schema final", async () => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		const cwd = makeTempDir();
+		const outputSchema = {
+			type: "object",
+			properties: { approved: { type: "boolean" }, verdict: { type: "string" } },
+			required: ["approved", "verdict"],
+		};
+		const sessionFile = await createPersistedSession(cwd, { agent: "reviewer", outputSchema });
+		MCPManager.setInstance(fakeMcpManager(() => []));
+		let handle: RevivedSessionHandle | undefined;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+			handle = createRevivedSession([]);
+			handle.setLastAssistant(JSON.stringify({ approved: false, verdict: "needs_revision" }));
+			return { session: handle.session } as CreateAgentSessionResult;
+		});
+
+		const ref = createRef(sessionFile);
+		registerAgent(ref.id, { displayName: ref.displayName, parentId: undefined, sessionFile, status: "parked" });
+		await (
+			await reviverFor(cwd, ref)
+		)(ref);
+
+		const artifactPath = path.join(cwd, "parent", `${ref.id}.md`);
+		await Bun.write(artifactPath, "# PASS\n\nApproved on first review.\n");
+
+		const observer = handle?.observer();
+		expect(observer).toBeDefined();
+		const record: CustomMessage = {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "please revise",
+			display: true,
+			details: { id: "irc-1", from: "Main", message: "please revise" },
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+		await observer?.([record])?.();
+
+		const refreshed = await Bun.file(artifactPath).text();
+		expect(refreshed).not.toContain("# PASS");
+		expect(JSON.parse(refreshed)).toEqual({ approved: false, verdict: "needs_revision" });
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+	});
+
 	it("restores the persisted per-agent advisor opt-in on cold revival", async () => {
 		const created = stubCreate();
 		const advisorSettings = async (advisor?: string) => {
@@ -1076,6 +1167,11 @@ describe("persisted subagent revival", () => {
 		});
 		cleanups.push(() => rpcRegistry.dispose());
 		rpcRegistry.setSubscriptionLevel("progress");
+		registerAgent("Main", {
+			kind: "main",
+			parentId: undefined,
+			session: { deliverIrcMessage: async () => "injected" },
+		});
 		const { ref, handle } = await reviveRegistered(eventBus);
 		await runWake(handle);
 		await terminal.promise;

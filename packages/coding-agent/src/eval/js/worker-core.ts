@@ -289,6 +289,7 @@ export class WorkerCore {
 			// Only here does the process directory belong to the cells; elsewhere it is the host's.
 			extraGlobals:
 				this.#options.mode === "isolated" && this.#options.chdir ? { __omp_process_cwd__: processCwd } : undefined,
+			restrictedIo: snapshot.restrictedIo,
 		});
 		return this.#runtime;
 	}
@@ -353,6 +354,7 @@ export class WorkerCore {
 			// An isolated worker owns its realm's modules; inline, the realm is the host's.
 			if (touchLog && this.#options.mode === "isolated") trackRun(touchLog, () => runtime.touchLog());
 			runtime.setCwd(snapshot.cwd);
+			runtime.setRestrictedIo(snapshot.restrictedIo === true);
 			runtime.syncPreludes(snapshot.preludes ?? []);
 			const value = await runtime.run(code, filename, hooks, {
 				runId,

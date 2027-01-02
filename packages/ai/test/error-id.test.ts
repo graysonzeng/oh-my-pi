@@ -54,6 +54,18 @@ describe("error-id classification", () => {
 		},
 	);
 
+	it("classifies OpenAI bad_response_status_code as transient", () => {
+		const assistant = message({
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-5",
+			errorMessage: "Error Code bad_response_status_code: openai_error",
+		});
+		const id = AIError.classifyMessage(assistant);
+		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.retriable(id)).toBe(true);
+	});
+
 	it.each([400, 401, 403, 408, 429, 500])("uses HTTP %s when classifying Codex body-read diagnostics", errorStatus => {
 		const error = new AIError.ProviderHttpError(bodyRead, errorStatus);
 		const retry = errorStatus === 408 || errorStatus === 429 || errorStatus >= 500;

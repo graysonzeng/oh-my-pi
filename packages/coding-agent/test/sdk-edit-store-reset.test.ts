@@ -33,6 +33,7 @@ describe("sdk edit-store session reset", () => {
 			"browser.enabled": false,
 			"computer.enabled": false,
 			"compaction.enabled": false,
+			"advisor.allowSameModel": true,
 			"todo.enabled": false,
 		});
 		settings.setModelRole("default", ADVISOR_MODEL);

@@ -14,7 +14,13 @@ import {
 	Settings,
 	type SettingsOptions,
 } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { bindEffects, lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { bindEffects, combine, lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { cfgEvalJs } from "@oh-my-pi/pi-coding-agent/eval/settings";
+import {
+	cfgConsultAllowSameModel,
+	cfgConsultEnabled,
+	cfgToolsPtcMode,
+} from "@oh-my-pi/pi-coding-agent/config/workflow-settings";
 
 import * as discovery from "@oh-my-pi/pi-coding-agent/discovery";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
@@ -41,7 +47,10 @@ import {
 	cfgProvidersMaxInFlightRequests,
 	cfgRetryFallbackChains,
 	cfgDefaultThinkingLevel,
+	cfgCodeModeInputs,
 	cfgInlineToolDescriptors,
+	cfgProvidersOpenaiCodexCodeMode,
+	cfgProvidersOpenaiCodexCodeModeDirectTools,
 	cfgRetryModelFallback,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import {
@@ -977,6 +986,115 @@ describe("Settings", () => {
 			expect(signalCount).toBe(1);
 			expect(settings.getModelRole("default")).toBe("openai/updated");
 			expect(settings.getModelRole("runtime")).toBe("openai/runtime");
+		});
+
+		it("notifies consultation availability changes without unmasking runtime overrides", async () => {
+			await writeSettings({ consult: { enabled: true, allowSameModel: false } });
+			const settings = await init();
+			const observed: boolean[] = [];
+			const unsubscribe = combine({
+				enabled: cfgConsultEnabled,
+				allowSameModel: cfgConsultAllowSameModel,
+			}).listen(settings, () => {
+				observed.push(cfgConsultAllowSameModel.get(settings));
+			});
+			try {
+				await settings.reloadFromDisk();
+				await tick();
+				expect(observed).toEqual([]);
+				await writeSettings({ consult: { enabled: true, allowSameModel: true } });
+				await settings.reloadFromDisk();
+				await tick();
+				expect(observed).toEqual([true]);
+				cfgConsultAllowSameModel.override(settings, false);
+				await tick();
+				await settings.reloadFromDisk();
+				await tick();
+				expect(observed).toEqual([true, false]);
+				cfgConsultAllowSameModel.clearOverride(settings);
+				await tick();
+				expect(observed).toEqual([true, false, true]);
+			} finally {
+				unsubscribe();
+			}
+		});
+
+		it("signals Code Mode partition inputs picked up from disk", async () => {
+			await writeSettings({ providers: { "openai-codex": { codeMode: "off" } }, eval: { js: true } });
+			const settings = await init();
+			let signalCount = 0;
+			const unsubscribe = combine({
+				base: cfgCodeModeInputs,
+				ptcMode: cfgToolsPtcMode,
+			}).listen(settings, () => {
+				signalCount++;
+			});
+			try {
+				await settings.reloadFromDisk();
+				await tick();
+				expect(signalCount).toBe(0);
+
+				await writeSettings({ providers: { "openai-codex": { codeMode: "on" } }, eval: { js: true } });
+				await settings.reloadFromDisk();
+				await tick();
+				expect(cfgProvidersOpenaiCodexCodeMode.get(settings)).toBe("on");
+				expect(signalCount).toBe(1);
+
+				await writeSettings({
+					providers: { "openai-codex": { codeMode: "on", codeModeDirectTools: ["bash"] } },
+					eval: { js: false },
+				});
+				await settings.reloadFromDisk();
+				await tick();
+				expect(cfgEvalJs.get(settings)).toBe(false);
+				expect(cfgProvidersOpenaiCodexCodeModeDirectTools.get(settings)).toEqual(["bash"]);
+				expect(signalCount).toBe(2);
+
+				await writeSettings({
+					providers: { "openai-codex": { codeMode: "on", codeModeDirectTools: ["bash"] } },
+					eval: { js: false },
+					edit: { mode: "apply_patch" },
+				});
+				await settings.reloadFromDisk();
+				await tick();
+				expect(cfgEditMode.get(settings)).toBe("apply_patch");
+				expect(signalCount).toBe(3);
+
+				await writeSettings({
+					providers: { "openai-codex": { codeMode: "on", codeModeDirectTools: ["bash"] } },
+					eval: { js: false },
+					edit: { mode: "apply_patch" },
+					tools: { ptc: { mode: "on" } },
+				});
+				await settings.reloadFromDisk();
+				await tick();
+				expect(cfgToolsPtcMode.get(settings)).toBe("on");
+				expect(signalCount).toBe(4);
+			} finally {
+				unsubscribe();
+			}
+		});
+
+		it("signals Code Mode partition inputs supplied by the destination project", async () => {
+			await writeSettings({ providers: { "openai-codex": { codeMode: "off" } } });
+			const settings = await init();
+			const otherProject = tempDir.join("code-mode-project");
+			await Bun.write(
+				path.join(getProjectAgentDir(otherProject), "config.yml"),
+				YAML.stringify({ providers: { "openai-codex": { codeMode: "on" } } }, null, 2),
+			);
+			let signalCount = 0;
+			const unsubscribe = cfgCodeModeInputs.listen(settings, () => {
+				signalCount++;
+			});
+			try {
+				await settings.reloadForCwd(otherProject);
+				await tick();
+				expect(cfgProvidersOpenaiCodexCodeMode.get(settings)).toBe("on");
+				expect(signalCount).toBe(1);
+			} finally {
+				unsubscribe();
+			}
 		});
 	});
 

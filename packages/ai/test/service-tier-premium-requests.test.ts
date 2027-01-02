@@ -11,12 +11,14 @@ import {
 	shouldSendServiceTier,
 } from "@oh-my-pi/pi-ai/types";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { applyOpenAIServiceTier } from "../src/providers/openai-shared";
 
-const m = (provider: string, api: Api, id: string) => ({
+const m = (provider: string, api: Api, id: string, baseUrl?: string) => ({
 	provider,
 	api,
 	id,
 	identity: classifyModel(provider, id),
+	...(baseUrl ? { baseUrl } : {}),
 });
 
 const openai = m("openai", "openai-responses", "gpt-5");
@@ -35,6 +37,18 @@ const customCodex = m("custom-relay", "openai-codex-responses", "gpt-5.5");
 const customOpenAIAliases = ["gpt-4o", "o3", "o4-mini", "codex-mini-latest"].map(id =>
 	m("custom-relay", "openai-responses", id),
 );
+const xai = m("xai", "openai-completions", "grok-4.5");
+const xaiOauth = m("xai-oauth", "openai-responses", "grok-4.5");
+const gatewayGrok = m("gateway", "openai-completions", "grok-4.6");
+const orGrok = m("openrouter", "openrouter", "x-ai/grok-4.5");
+const orGrokCompletions = m("openrouter", "openai-completions", "x-ai/grok-4.5");
+const aimlGrok = m("aimlapi", "openai-completions", "x-ai/grok-4-3");
+const grokImagine = m("xai", "openai-completions", "grok-imagine-image");
+const grokStt = m("xai", "openai-completions", "grok-stt-example");
+const grokVoice = m("xai", "openai-completions", "grok-voice-preview");
+const copilotGrok = m("github-copilot", "openai-completions", "grok-4.5");
+const customXaiRelay = m("custom-relay", "openai-completions", "grok-4.5", "https://api.x.ai/v1");
+const customGrokNoXaiHost = m("custom-relay", "openai-completions", "grok-4.5", "https://relay.example/v1");
 const unlisted = { ...codex, serviceTiers: ["ultrafast"] };
 const unreported = { ...codex, serviceTiers: [] };
 const offered = { ...codex, serviceTiers: ["priority", "ultrafast"] };
@@ -43,7 +57,21 @@ it.each([
 	["openai", [openai, codex, customOpenAI, customCodex, orOpenAI, ...customOpenAIAliases]],
 	["anthropic", [anthropic, vertexClaude, orAnthropic]],
 	["google", [gemini, vertexGemini, orGoogle]],
-	[undefined, [fireworks, fireworksOpenAI, m("openrouter", "openai-completions", "z-ai/glm-4.7")]],
+	["xai", [xai, xaiOauth, gatewayGrok, orGrok, orGrokCompletions, customXaiRelay]],
+	[
+		undefined,
+		[
+			fireworks,
+			fireworksOpenAI,
+			m("openrouter", "openai-completions", "z-ai/glm-4.7"),
+			customGrokNoXaiHost,
+			aimlGrok,
+			grokImagine,
+			grokStt,
+			grokVoice,
+			copilotGrok,
+		],
+	],
 ] as const)("classifies service tier family %s", (family, models) => {
 	for (const model of models) expect(serviceTierFamily(model)).toBe(family);
 });
@@ -76,6 +104,46 @@ describe("serviceTierOffersByAccount", () => {
 	it("has no verdict when discovery recorded no per-account tier list", () => {
 		expect(serviceTierOffersByAccount({ ...codex, accountAccess: { a: {}, b: {} } }, "ultrafast")).toBeUndefined();
 		expect(serviceTierOffersByAccount(codex, "ultrafast")).toBeUndefined();
+	});
+});
+
+describe("applyOpenAIServiceTier and xAI priority routing", () => {
+	it("sends and realizes only priority on xAI-capable Grok models", () => {
+		for (const model of [xai, xaiOauth, gatewayGrok, orGrok, orGrokCompletions, customXaiRelay]) {
+			expect(shouldSendServiceTier("priority", model)).toBe(true);
+			expect(shouldSendServiceTier("flex", model)).toBe(false);
+			expect(shouldSendServiceTier("scale", model)).toBe(false);
+			expect(shouldSendServiceTier("default", model)).toBe(false);
+			expect(shouldSendServiceTier("auto", model)).toBe(false);
+		}
+		expect(shouldSendServiceTier("priority", "xai")).toBe(true);
+		expect(shouldSendServiceTier("priority", "xai-oauth")).toBe(true);
+		expect(shouldSendServiceTier("priority", aimlGrok)).toBe(false);
+		expect(shouldSendServiceTier("priority", "gateway")).toBe(false);
+		expect(realizesPriorityServiceTier("priority", xai)).toBe(true);
+		expect(realizesPriorityServiceTier("priority", xaiOauth)).toBe(true);
+		expect(realizesPriorityServiceTier("priority", gatewayGrok)).toBe(true);
+		expect(realizesPriorityServiceTier("priority", customXaiRelay)).toBe(true);
+		expect(realizesPriorityServiceTier("priority", orGrok)).toBe(false);
+		expect(realizesPriorityServiceTier("priority", aimlGrok)).toBe(false);
+	});
+
+	it("writes priority for xAI-capable Grok and omits the field when off", () => {
+		const on: { service_tier?: "flex" | "scale" | "priority" } = {};
+		applyOpenAIServiceTier(on, "priority", xai);
+		expect(on.service_tier).toBe("priority");
+
+		const off: { service_tier?: "flex" | "scale" | "priority" } = {};
+		applyOpenAIServiceTier(off, undefined, xai);
+		expect(off.service_tier).toBeUndefined();
+
+		const flex: { service_tier?: "flex" | "scale" | "priority" } = {};
+		applyOpenAIServiceTier(flex, "flex", xai);
+		expect(flex.service_tier).toBeUndefined();
+	});
+
+	it("keeps xai entries in coerceServiceTierByFamily", () => {
+		expect(coerceServiceTierByFamily({ xai: "priority" })).toEqual({ xai: "priority" });
 	});
 });
 

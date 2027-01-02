@@ -127,7 +127,12 @@ describe("AgentSession advisor auto-resume suppression", () => {
 	async function createSession(opts: SessionOptions = {}) {
 		const mock = createMockModel(opts.mock);
 		const advisorMock = opts.advisor ? createMockModel(opts.advisor) : undefined;
-		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, ...opts.settings });
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"advisor.allowSameModel": true,
+			...opts.settings,
+		});
 		if (advisorMock) settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);

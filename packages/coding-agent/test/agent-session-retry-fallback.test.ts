@@ -80,6 +80,8 @@ import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { buildResolvedModelOptimization } from "../src/model-optimization";
+import type { ModelOptimizationProfile, ResolvedModelOptimization } from "../src/model-optimization/types";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const OVERLOADED_503 = "overloaded_error: provider returned error 503";
@@ -240,7 +242,10 @@ function nativeReplayAdvisorRun(
 	return advisorRun(h, {
 		model: primary,
 		chains: { advisor: chain.map(sel) },
-		settings: { "compaction.methodOrder": policy === "remote-disabled" ? ["soft"] : ["remote", "soft"] },
+		settings: {
+			"advisor.allowSameModel": true,
+			"compaction.methodOrder": policy === "remote-disabled" ? ["soft"] : ["remote", "soft"],
+		},
 		roles: { advisor: sel(primary) },
 		respond,
 	});
@@ -1954,7 +1959,7 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	// The mock reduces a thrown error to its message text, so the 402 lives in the message.
-	it.each(["HTTP 402 Payment is required", "HTTP 402"])(
+	it.each(["HTTP 402 Payment Required", "HTTP 402 Payment is required", "HTTP 402"])(
 		"rotates sibling credentials on %p without invoking model fallback",
 		async message => {
 			let currentKey = "key-A";
@@ -1983,6 +1988,35 @@ describe("AgentSession retry fallback", () => {
 			expect(sel(session.model!)).toBe(GPT4O);
 		},
 	);
+
+	it("rotates sibling credentials on 401 Insufficient balance without same-credential backoff", async () => {
+		let currentKey = "key-A";
+		const keys: string[] = [];
+		const markReached = vi.spyOn(h.registry.authStorage.limits, "markReached").mockImplementation(async () => {
+			currentKey = "key-B";
+			return { switched: true };
+		});
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const { session, requested } = h.fallback({
+			model: GPT4O,
+			chains: { [GPT4O]: [FLASH] },
+			settings: { "retry.maxRetries": 2, "retry.maxDelayMs": 60 * 60 * 1000, "retry.modelFallback": true },
+			respond: { [GPT4O]: [{ throw: "401 Insufficient balance" }] },
+			agent: {
+				getApiKey: () => {
+					keys.push(currentKey);
+					return currentKey;
+				},
+			},
+		});
+
+		await turn(session, "Prompt requiring credential rotation");
+
+		expect(markReached).toHaveBeenCalledTimes(1);
+		expect(requested).toEqual([GPT4O, GPT4O]);
+		expect(keys).toEqual(["key-A", "key-B"]);
+		expect(sel(session.model!)).toBe(GPT4O);
+	});
 
 	it.each([
 		{
@@ -4513,5 +4547,183 @@ describe("AgentSession retry fallback", () => {
 
 		expect(routes).toContain("openrouter/z-ai/glm-4.7@chutes");
 		expect(lastAssistant(session).stopReason).not.toBe("error");
+	});
+
+	it("reconciles model optimization across retry fallback and lazy revert to primary", async () => {
+		const requestedPrompts: string[] = [];
+		const runtime: { resolved: ResolvedModelOptimization } = { resolved: {} };
+		const claudeProfile: ModelOptimizationProfile = {
+			id: "retry-claude",
+			modelPattern: "claude-*",
+			promptStrategy: { kind: "concise", systemPromptTemplate: "concise-claude" },
+		};
+		const openaiProfile: ModelOptimizationProfile = {
+			id: "retry-openai",
+			modelPattern: "gpt-*",
+			promptStrategy: { kind: "structured", systemPromptTemplate: "structured-gpt" },
+		};
+		const advance = frozenClock();
+		const { session, requested } = h.fallback({
+			model: SONNET,
+			chains: [MINI],
+			settings: {
+				...COMPACTING,
+				"retry.maxRetries": 0,
+				"retry.modelFallback": true,
+				"retry.fallbackRevertPolicy": "always",
+				"retry.fallbackCooldownMs": 120,
+			},
+			respond: (model, { context }) => {
+				requestedPrompts.push(context.systemPrompt?.join("\n") ?? "");
+				return sel(model) === SONNET
+					? {
+							content: [{ type: "thinking", thinking: BIG_TEXT }],
+							stopReason: "error",
+							errorMessage: RATE_LIMITED.throw,
+						}
+					: { content: ["ok"] };
+			},
+			session: {
+				reconcileModelOptimization: async model =>
+					buildResolvedModelOptimization(model.provider === "anthropic" ? claudeProfile : openaiProfile),
+				applyModelOptimization: resolved => {
+					runtime.resolved = resolved;
+				},
+				rebuildSystemPrompt: async () => ({
+					systemPrompt: runtime.resolved.promptBlock ? ["Test", runtime.resolved.promptBlock] : ["Test"],
+				}),
+			},
+		});
+
+		await turn(session, "small retry input");
+		expect(requested).toEqual([SONNET, MINI]);
+		expect(sel(session.model!)).toBe(MINI);
+		expect(requestedPrompts[1]).toContain("structured-gpt");
+		expect(requestedPrompts[1]).not.toContain("concise-claude");
+
+		advance(240);
+		await turn(session, "Third prompt should lazily revert to primary");
+		expect(requested).toEqual([SONNET, MINI, MINI, SONNET]);
+		expect(sel(session.model!)).toBe(SONNET);
+		expect(requestedPrompts[3]).toContain("concise-claude");
+		expect(requestedPrompts[3]).not.toContain("structured-gpt");
+	});
+
+	it("falls back after capped empty stops and delivers fallback text (issue #9523)", async () => {
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const { session, requested } = h.fallback({
+			model: SONNET,
+			chains: [MINI],
+			settings: { "retry.enabled": true, "retry.modelFallback": true },
+			respond: model =>
+				sel(model) === SONNET
+					? { content: [], stopReason: "stop", usage: { output: 0, cacheRead: 0 } }
+					: { content: ["Recovered after empty-stop fallback."] },
+		});
+
+		await turn(session, "Answer the question");
+
+		expect(requested).toEqual([SONNET, SONNET, SONNET, SONNET, MINI]);
+		expect(sel(session.model!)).toBe(MINI);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Recovered after empty-stop fallback." }]);
+	});
+
+	it("falls back after capped billed dropped-content empty stops", async () => {
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const { session, requested } = h.fallback({
+			model: SONNET,
+			chains: [MINI],
+			settings: { "retry.enabled": true, "retry.modelFallback": true },
+			respond: model =>
+				sel(model) === SONNET
+					? { content: [], stopReason: "stop", usage: { output: 1, cacheRead: 0 } }
+					: { content: ["Recovered after billed empty-stop fallback."] },
+		});
+
+		await turn(session, "Answer the question");
+
+		expect(requested).toEqual([SONNET, SONNET, SONNET, SONNET, MINI]);
+		expect(sel(session.model!)).toBe(MINI);
+		expect(lastAssistant(session).content).toEqual([
+			{ type: "text", text: "Recovered after billed empty-stop fallback." },
+		]);
+	});
+
+	it.each([
+		"503 auth_unavailable: no auth available (providers=xai, model=grok-4.6; last upstream error: You have run out of credits or need a Grok subscription. Add credits at https://accounts.x.ai)",
+		"HTTP 402 Payment Required",
+		"503 Payment Required",
+	])("does not same-model retry permanent auth or payment failure or invent a fallback (%s)", async errorMessage => {
+		vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+		const { session, requested } = h.fallback({
+			model: SONNET,
+			chains: { "unrelated-role": [MINI] },
+			settings: {
+				"retry.enabled": true,
+				"retry.maxRetries": 4,
+				"retry.maxDelayMs": 60 * 60 * 1000,
+				"retry.modelFallback": true,
+			},
+			respond: { [SONNET]: [{ throw: errorMessage }] },
+		});
+
+		await turn(session, "permanent provider failure");
+
+		expect(requested).toEqual([SONNET]);
+		expect(sel(session.model!)).toBe(SONNET);
+		const surfaced = lastAssistant(session).errorMessage ?? "";
+		expect(surfaced).toContain(errorMessage.includes("Payment Required") ? "Payment Required" : "auth_unavailable");
+		expect(surfaced).not.toMatch(/Retry budget exhausted|exceeds retry.maxDelayMs/);
+	});
+
+	it.each([
+		"503 auth_unavailable: no auth available (providers=codex, model=gpt-5.6-sol)",
+		"503 auth_unavailable: no auth available (providers=xai, model=grok-4.6; last upstream error: You have run out of credits or need a Grok subscription. Add credits at https://accounts.x.ai)",
+		"HTTP 402 Payment Required",
+		"503 Payment Required",
+	])("recovers permanent auth or payment failure only through a configured fallback (%s)", async errorMessage => {
+		vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+		const { session, requested } = h.fallback({
+			model: SONNET,
+			chains: { [SONNET]: [MINI] },
+			settings: {
+				"retry.enabled": true,
+				"retry.maxRetries": 4,
+				"retry.maxDelayMs": 60 * 60 * 1000,
+				"retry.modelFallback": true,
+			},
+			respond: { [SONNET]: [{ throw: errorMessage }] },
+		});
+
+		await turn(session, "recover via configured fallback");
+
+		expect(requested).toEqual([SONNET, MINI]);
+		expect(sel(session.model!)).toBe(MINI);
+	});
+
+	it("keeps same-model retry for a transient 503 that is not an auth or payment failure", async () => {
+		const waits: number[] = [];
+		vi.spyOn(scheduler, "wait").mockImplementation(async delay => {
+			if (typeof delay === "number") waits.push(delay);
+		});
+		const { session, requested } = h.fallback({
+			model: SONNET,
+			settings: {
+				"retry.enabled": true,
+				"retry.maxRetries": 1,
+				"retry.maxDelayMs": 60_000,
+				"retry.modelFallback": false,
+			},
+			respond: {
+				[SONNET]: [{ throw: "503 service unavailable: overloaded_error" }, { content: ["ok:transient-retry"] }],
+			},
+		});
+
+		await turn(session, "transient overload");
+
+		expect(requested).toEqual([SONNET, SONNET]);
+		expect(waits.some(delay => delay > 0)).toBe(true);
+		expect(sel(session.model!)).toBe(SONNET);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "ok:transient-retry" }]);
 	});
 });

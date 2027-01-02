@@ -131,4 +131,53 @@ describe("AgentSession thinking-loop retry", () => {
 		expect(contexts).toHaveLength(2);
 		expect(contexts[1].messages).toEqual(contexts[0].messages);
 	});
+
+	it("stops repeated Grok thinking loops after one corrective retry", async () => {
+		const recovery = createMockModel({
+			provider: "gateway",
+			id: "grok-4.6",
+			handler: { content: ["must remain unused"] },
+		});
+		let calls = 0;
+		const { session, authStorage } = createTestSession({
+			model: recovery.model,
+			agent: {
+				convertToLlm,
+				streamFn: (model, context, options) => {
+					calls++;
+					return calls <= 2
+						? errorIdOnlyThinkingLoop(model, context, options)
+						: recovery.stream(model, context, options);
+				},
+			},
+			settings: {
+				"compaction.enabled": false,
+				"retry.maxRetries": 10,
+				"retry.modelFallback": false,
+				"todo.enabled": false,
+				modelRoles: { default: `${recovery.provider}/${recovery.id}` },
+			},
+		});
+		authStorage.keys.setRuntime("gateway", "gateway-test-key");
+		mockSchedulerWaitWithClock();
+		const starts: Array<Extract<AgentSessionEvent, { type: "auto_retry_start" }>> = [];
+		const ends: Array<Extract<AgentSessionEvent, { type: "auto_retry_end" }>> = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") starts.push(event);
+			if (event.type === "auto_retry_end") ends.push(event);
+		});
+
+		await session.prompt("Trigger repeated Grok thinking loops");
+		await session.waitForIdle();
+
+		expect(calls).toBe(2);
+		expect(starts).toHaveLength(1);
+		expect(starts[0]).toMatchObject({ attempt: 1, maxAttempts: 1 });
+		expect(ends).toHaveLength(1);
+		expect(ends[0]).toMatchObject({ success: false, attempt: 1 });
+		const last = session.agent.state.messages.findLast(message => message.role === "assistant");
+		expect(last?.stopReason).toBe("error");
+		expect(last?.errorMessage).toBe("Retry budget exhausted after 1 retry: loop guard stopped repeated reasoning");
+		expect(session.isRetrying).toBe(false);
+	});
 });

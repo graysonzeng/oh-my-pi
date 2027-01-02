@@ -10,7 +10,8 @@ const MESSAGE_ID = doc("string", "Shared by the start, updates, and end of one m
 
 export const eventDefs = {
 	AutoCompactionReason: "'threshold' | 'overflow' | 'idle' | 'incomplete'",
-	AutoCompactionAction: "'context-full' | 'remote' | 'handoff' | 'shake' | 'spotlight' | 'smolscan' | 'snapcompact'",
+	AutoCompactionAction:
+		"'context-full' | 'remote' | 'handoff' | 'shake' | 'spotlight' | 'smolscan' | 'snapcompact' | 'structured'",
 	CacheWarmingPhase: "'streaming' | 'idle'",
 	CacheWarmingMethod: "'prewarm' | 'replay'",
 	CacheWarmingOutcome: "'hit' | 'miss' | 'error' | 'aborted'",
@@ -31,6 +32,7 @@ export const eventDefs = {
 		),
 		"messageCount?": doc("number.integer", "Original message count when the frame was compacted."),
 		"isTerminal?": doc("boolean", "False when a continuation or async delivery remains."),
+		"deliveryId?": doc("string", "Async-job delivery that produced this run, when one did."),
 		"yielded?": doc(
 			"boolean",
 			"The agent finished its turn and resumes only for queued input or background-job results.",

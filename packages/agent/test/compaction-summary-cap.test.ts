@@ -7,9 +7,13 @@ import {
 	MAX_SUMMARY_TOKENS,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { checkpointSummary } from "./helpers";
 import { captureFetch, makePreparation, SPLIT_TURN, sonnet, spyComplete, textReply } from "./helpers/tagent2";
 
 const messages: AgentMessage[] = [{ role: "user", content: "start work", timestamp: 1 }, textReply("started")];
+
+/** A valid local summary every mocked completion can legally return. */
+const validSummary = checkpointSummary();
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -20,7 +24,7 @@ const budgetsOf = (calls: unknown[][]) =>
 
 /** Runs a split-turn compaction and returns every request's sorted output budget. */
 async function splitTurnBudgets(settings: Partial<CompactionSettings>, summaryMaxTokens?: number) {
-	const spy = spyComplete();
+	const spy = spyComplete(textReply(validSummary));
 	const preparation = makePreparation(
 		{ ...SPLIT_TURN, messagesToSummarize: messages, tokensBefore: 900_000 },
 		settings,
@@ -39,7 +43,7 @@ describe("compaction summary output budget", () => {
 	])(
 		"generateSummary budgets $expected output tokens for reserve $reserve",
 		async ({ reserve, model, summaryMaxTokens, expected }) => {
-			const spy = spyComplete();
+			const spy = spyComplete(textReply(validSummary));
 			await generateSummary(messages, model, reserve, "test-key", undefined, undefined, undefined, {
 				summaryMaxTokens,
 			});
@@ -48,7 +52,7 @@ describe("compaction summary output budget", () => {
 	);
 
 	test("forwards the cap to remote compaction", async () => {
-		const { fetch, requests } = captureFetch({ summary: "summary" });
+		const { fetch, requests } = captureFetch({ summary: validSummary });
 		await generateSummary(messages, sonnet(), 150_000, "test-key", undefined, undefined, undefined, {
 			remoteEndpoint: "https://compaction.example.test/summarize",
 			fetch,
@@ -73,7 +77,7 @@ describe("compaction summary output budget", () => {
 	);
 
 	test("delivers extension context to every split-turn summary request", async () => {
-		const spy = spyComplete();
+		const spy = spyComplete(textReply(validSummary));
 		const extraContext = "Extension note: the deploy freeze stays in place until Friday.";
 		await compact(makePreparation(SPLIT_TURN), sonnet(), "test-key", undefined, undefined, {
 			extraContext: [extraContext],

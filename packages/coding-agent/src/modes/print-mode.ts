@@ -8,7 +8,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+import { $flag, hasFsCode, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
@@ -82,6 +82,12 @@ export interface PrintModeOptions {
 export const PRINT_MODE_ADVISOR_DRAIN_TIMEOUT_MS = 10 * 60_000;
 /** Error exits cannot hold automation for the full normal drain budget. */
 export const PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS = 30_000;
+/**
+ * How often text print mode reminds that it is still waiting for the first
+ * model stream event. Cleared as soon as stream progress arrives (or the turn
+ * ends), so the line cannot outlive a real first event and mislabel later work.
+ */
+export const PRINT_MODE_WAITING_HEARTBEAT_MS = 60_000;
 /** Largest setTimeout delay before 32-bit overflow (Node/Bun fire in ~1 ms past this). */
 const MAX_TIMER_MS = 2_147_483_647;
 /** Exit status of a run the cost gate stopped (`--max-cost` / `session.maxCost` reached). */
@@ -102,12 +108,15 @@ function stripProviderPayload<T extends AgentMessage>(message: T): T {
 /**
  * Shape an event for `--mode json` output.
  *
- * Removes two classes of bloat so transcripts grow linearly with conversation
- * size instead of quadratically (a single long turn used to re-serialize its
- * whole in-progress message on every streamed delta, producing multi-GB logs):
+ * Removes bloat so transcripts grow linearly with conversation size instead of
+ * quadratically (a single long turn used to re-serialize its whole in-progress
+ * message on every streamed delta, producing multi-GB logs):
  * - `message_update` snapshots (`message`, `assistantMessageEvent.partial`,
  *   and the `done`/`error` payloads) are dropped; only the incremental delta
  *   is printed. The authoritative message follows in `message_end`.
+ * - `tool_execution_update` and `tool_stream_update` payloads (`args`,
+ *   `partialResult`, `update`) are dropped; the authoritative result follows in
+ *   `tool_execution_end`.
  * - `providerPayload` is transport-native replay state, opaque and useless
  *   outside this process.
  * - Loop pauses and the run's end keep the JSON stream's per-loop `agent_end`
@@ -117,6 +126,7 @@ export function printableEvent(sessionEvent: AgentSessionEvent): unknown {
 	const event = toWireEvent(sessionEvent);
 	switch (event.type) {
 		case "tool_stream_update":
+		case "tool_execution_update":
 			return { type: event.type, toolCallId: event.toolCallId, toolName: event.toolName };
 		case "message_update": {
 			const streamEvent = event.assistantMessageEvent;
@@ -145,6 +155,10 @@ export function printableEvent(sessionEvent: AgentSessionEvent): unknown {
 	}
 }
 
+function isStdoutBrokenPipe(err: unknown): boolean {
+	return hasFsCode(err, "EPIPE") || hasFsCode(err, "ERR_STREAM_DESTROYED");
+}
+
 /**
  * Serialized print-mode stdout.
  *
@@ -154,14 +168,29 @@ export function printableEvent(sessionEvent: AgentSessionEvent): unknown {
  * Only one write is in flight. Coalesce records already waiting behind it,
  * never delaying an isolated record to fill a batch. Shutdown blocks on
  * {@link drained}. Same truncation class as issue #5309 (issue #7635).
+ *
+ * Broken downstream pipes (`EPIPE` / `ERR_STREAM_DESTROYED`, e.g. `tee` exiting
+ * ahead of us on `SIGTERM` or `| head`) settle cleanly and drop further writes
+ * instead of escalating through `drained()` into a fatal crash. Non-pipe errors
+ * (such as `ENOSPC`) still reject.
  */
 class SerialStdout {
 	#tail: Promise<void> = Promise.resolve();
 	#queued?: { text: string };
 	#failure?: { error: unknown };
+	#brokenPipe = false;
+
+	#handleBrokenPipe(err: unknown): boolean {
+		if (!isStdoutBrokenPipe(err)) return false;
+		if (!this.#brokenPipe) {
+			this.#brokenPipe = true;
+			logger.debug("Print mode stdout pipe closed", { err });
+		}
+		return true;
+	}
 
 	writeLine(text: string): void {
-		if (this.#failure) return;
+		if (this.#failure || this.#brokenPipe) return;
 		// Cap combined chunks in UTF-16 code units without scanning UTF-8 bytes.
 		// Large records pass through intact, without copying them into another string.
 		if (this.#queued && this.#queued.text.length + text.length <= 16 * 1024) {
@@ -172,19 +201,23 @@ class SerialStdout {
 		this.#queued = batch;
 		this.#tail = this.#tail.then(async () => {
 			if (this.#queued === batch) this.#queued = undefined;
-			if (this.#failure) return;
+			if (this.#failure || this.#brokenPipe) return;
 			try {
 				const { promise, resolve, reject } = Promise.withResolvers<void>();
-				process.stdout.write(batch.text, err => (err ? reject(err) : resolve()));
+				process.stdout.write(batch.text, err => {
+					if (!err || this.#handleBrokenPipe(err)) resolve();
+					else reject(err);
+				});
 				await promise;
 			} catch (error) {
+				if (this.#handleBrokenPipe(error)) return;
 				// Stop at the first failed write, even if shutdown hasn't joined the tail yet.
 				this.#failure = { error };
 			}
 		});
 	}
 
-	/** Settles once every line written so far has drained; rejects with the first write error. */
+	/** Settles once every line written so far has drained; rejects with the first non-broken-pipe write error. */
 	async drained(): Promise<void> {
 		await this.#tail;
 		if (this.#failure) throw this.#failure.error;
@@ -294,6 +327,22 @@ async function runPrintModeCore(
 			// every later diagnostic and reject the awaited tail below.
 			.catch(() => {});
 	};
+	// Text-mode first-event wait heartbeat. Declared before dispatch/subscribe
+	// so abort, retry, and stream-progress paths can clear the same timer.
+	let waitingHeartbeat: ReturnType<typeof setInterval> | undefined;
+	const clearWaitingHeartbeat = (): void => {
+		if (waitingHeartbeat === undefined) return;
+		clearInterval(waitingHeartbeat);
+		waitingHeartbeat = undefined;
+	};
+	const armWaitingHeartbeat = (): void => {
+		if (mode !== "text") return;
+		clearWaitingHeartbeat();
+		waitingHeartbeat = setInterval(() => {
+			writeStderrLine("Still waiting for the first model event...");
+		}, PRINT_MODE_WAITING_HEARTBEAT_MS);
+		waitingHeartbeat.unref?.();
+	};
 	// Route slash input through the shared dispatcher so builtins run locally
 	// (e.g. `/mcp reauth <name>` opens the browser) instead of prompting the
 	// model with the literal text. Unknown or non-slash input falls through to
@@ -388,24 +437,31 @@ async function runPrintModeCore(
 		if (parsed.name === "retry" && !(await prepareAgentTurn())) {
 			// The strict gate refused the turn the command would schedule:
 			// reported, consumed without executing, and the run exits 1.
+			clearWaitingHeartbeat();
 			return true;
 		}
 		const { executeAcpBuiltinSlashCommand } = await import("../slash-commands/acp-builtins");
 		const refusalBeforeCommand = session.costCapRefusal;
-		const result = await executeAcpBuiltinSlashCommand(message, builtinRuntimeFor());
-		// The allow-list only matches registered commands, so `false` (not a
-		// command) and a `{ prompt }` residual cannot occur; stay defensive.
-		if (result === false || "prompt" in result) return false;
-		if (result.failed) builtinFailed = true;
-		// A builtin that scheduled a real agent turn (`/retry`) admitted that
-		// turn: its answer (and stop reason) belong to this run.
-		if (result.agentInvoked) {
-			admittedAgentTurn = true;
-			costCapRefusalBeforeTurn = refusalBeforeCommand;
+		try {
+			const result = await executeAcpBuiltinSlashCommand(message, builtinRuntimeFor());
+			// The allow-list only matches registered commands, so `false` (not a
+			// command) and a `{ prompt }` residual cannot occur; stay defensive.
+			if (result === false || "prompt" in result) return false;
+			if (result.failed) builtinFailed = true;
+			// A builtin that scheduled a real agent turn (`/retry`) admitted that
+			// turn: its answer (and stop reason) belong to this run.
+			if (result.agentInvoked) {
+				admittedAgentTurn = true;
+				costCapRefusalBeforeTurn = refusalBeforeCommand;
+			}
+			// A recovery command may have repaired a server the strict gate
+			// failed on, so the gate re-evaluates before the next model turn.
+			return true;
+		} finally {
+			// `/retry` arms the waiting heartbeat above but never enters `promptTurn`,
+			// whose `finally` would otherwise clear it.
+			if (parsed.name === "retry") clearWaitingHeartbeat();
 		}
-		// A recovery command may have repaired a server the strict gate
-		// failed on, so the gate re-evaluates before the next model turn.
-		return true;
 	};
 
 	// Discriminates a store failure from any other dispose rejection below.
@@ -490,6 +546,17 @@ async function runPrintModeCore(
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
 		if (schemaRun) trackYield(event);
+		// First semantic stream progress ends the pre-first-event wait; keep the
+		// heartbeat wording accurate and stop it on abort/completion markers too.
+		if (
+			event.type === "message_start" ||
+			event.type === "message_update" ||
+			event.type === "tool_execution_start" ||
+			event.type === "turn_end" ||
+			event.type === "agent_end"
+		) {
+			clearWaitingHeartbeat();
+		}
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
@@ -510,7 +577,16 @@ async function runPrintModeCore(
 		} else if (event.type === "auto_retry_start") {
 			// Text mode shows only `Working...` while a turn runs; a turn stuck retrying
 			// (offline, an outage) must say why instead of looking like a slow answer.
+			clearWaitingHeartbeat();
 			writeStderrLine(`Retrying (${event.attempt}/${event.maxAttempts}): ${singleLine(event.errorMessage)}`);
+		} else if (event.type === "retry_fallback_applied") {
+			// A silent model swap would mask live-suite pin failures (acceptance A3) and
+			// hide the effective model on authorized hang fallbacks (acceptance B3).
+			// JSON mode already emitted this event on stdout above; text mode logs the swap.
+			const reason = event.reason ? ` (${singleLine(event.reason)})` : "";
+			writeStderrLine(
+				`Falling back (${singleLine(event.role)}): ${singleLine(event.from)} → ${singleLine(event.to)}${reason}`,
+			);
 		}
 	});
 
@@ -587,6 +663,7 @@ async function runPrintModeCore(
 			return false;
 		}
 		writeTextWorkingIndicator();
+		armWaitingHeartbeat();
 		session.setTextOutput(mode === "text" ? "buffered" : "discardable");
 		return true;
 	};
@@ -619,7 +696,13 @@ async function runPrintModeCore(
 			forgetYield();
 			consecutiveYieldErrors = 0;
 		}
-		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, audios, commandStart }));
+		try {
+			await logger.time("print:prompt", () =>
+				submitCliPrompt(cliPromptHost, text, { images, audios, commandStart }),
+			);
+		} finally {
+			clearWaitingHeartbeat();
+		}
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
@@ -747,7 +830,24 @@ async function runPrintModeCore(
 		(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
 		!isSilentAbort(assistantMsg) &&
 		!signalTeardownActive();
-	const answered = !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped;
+	// `--max-time` can expire before any assistant message is recorded, or after
+	// a tool-call turn (`stopReason === "toolUse"`) is truncated before a final
+	// reply. Builtin-only runs, signal teardowns, and completed tool-only turns
+	// (`stopReason === "stop"`) keep their existing behavior.
+	const deadlineExpiredWithoutResponse =
+		!strictMCPFailure &&
+		!costCapped &&
+		!asyncWaitExpired &&
+		admittedAgentTurn &&
+		!signalTeardownActive() &&
+		(assistantMsg === undefined || assistantMsg.stopReason === "toolUse") &&
+		options.deadline !== undefined &&
+		Date.now() >= options.deadline;
+	if (deadlineExpiredWithoutResponse) {
+		writeStderrLine("Error: Deadline exceeded (--max-time reached before a final assistant response was produced).");
+	}
+	const answered =
+		!terminalFailure && !deadlineExpiredWithoutResponse && !strictMCPFailure && !asyncWaitExpired && !costCapped;
 
 	// An --output-schema run reports its yield, never the assistant's prose.
 	let schemaResult: string | undefined;
@@ -833,7 +933,7 @@ async function runPrintModeCore(
 		// verdict is the point of a headless advisor run, so wait through recovery,
 		// and wait on `strict` reviewers past the budget like every primary boundary.
 		await session.waitForAdvisorCatchup(
-			terminalFailure || costCapped
+			terminalFailure || deadlineExpiredWithoutResponse || costCapped
 				? PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS
 				: PRINT_MODE_ADVISOR_DRAIN_TIMEOUT_MS,
 			{ waitThroughRecovery: true, strictWithoutDeadline: true },
@@ -845,6 +945,9 @@ async function runPrintModeCore(
 	// Block shutdown until every serialized stdout write (including the final
 	// agent_end and late JSON advisor events) has drained; process.exit would
 	// otherwise discard the buffered tail and truncate the last record.
+	// Safety net: prompt/retry finally and stream-progress clears cover the live
+	// turn; dispose still clears any stray interval after advisor drain.
+	clearWaitingHeartbeat();
 	// Dispose before returning the status instead of hard-exiting ahead of it:
 	// the awaited `dispose()` runs the browser reaper (releaseTabsForOwner), so
 	// an OMP-owned Chromium cannot survive the exit (issue #5643).
@@ -883,6 +986,15 @@ async function runPrintModeCore(
 	// A run without a valid result exits 4, even when a command was refused or persistence failed: the schema
 	// check runs only when no turn failed, no wait expired and strict MCP held, so it outranks only those two.
 	if (schemaFailed) return OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE;
-	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired) return 1;
+	if (
+		terminalFailure ||
+		deadlineExpiredWithoutResponse ||
+		durabilityFailure ||
+		strictMCPFailure ||
+		builtinFailed ||
+		asyncWaitExpired
+	) {
+		return 1;
+	}
 	return costCapped ? PRINT_MODE_COST_CAP_EXIT_CODE : 0;
 }

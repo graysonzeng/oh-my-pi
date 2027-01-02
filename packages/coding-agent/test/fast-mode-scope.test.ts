@@ -397,6 +397,88 @@ describe("/fast targets the current model's service-tier family", () => {
 		expect(session.serviceTierByFamily).toEqual({});
 	});
 
+	it("enables priority on the xai family for bundled Grok", () => {
+		const grok = createSession(
+			tierModel({ id: "grok-4.6", api: "openai-completions", provider: "xai", baseUrl: "https://api.x.ai/v1" }),
+		);
+		expect(grok.setFastMode(true)).toBe(true);
+		expect(grok.serviceTierByFamily).toEqual({ xai: "priority" });
+		expect(grok.isFastModeEnabled()).toBe(true);
+		expect(grok.isFastModeActive()).toBe(true);
+	});
+
+	it("enables and realizes priority for gateway Grok on OpenAI-compat APIs", () => {
+		const grok = createSession(
+			tierModel({
+				id: "grok-4.6",
+				api: "openai-completions",
+				provider: "gateway",
+				baseUrl: "https://gateway.example/v1",
+			}),
+		);
+		expect(grok.setFastMode(true)).toBe(true);
+		expect(grok.serviceTierByFamily).toEqual({ xai: "priority" });
+		expect(grok.isFastModeEnabled()).toBe(true);
+		expect(grok.isFastModeActive()).toBe(true);
+	});
+
+	it("enables OpenRouter Grok without marking fast mode active", () => {
+		const grok = createSession(
+			tierModel({
+				id: "x-ai/grok-4.6",
+				api: "openrouter",
+				provider: "openrouter",
+				baseUrl: "https://openrouter.ai/api/v1",
+			}),
+		);
+		expect(grok.setFastMode(true)).toBe(true);
+		expect(grok.serviceTierByFamily).toEqual({ xai: "priority" });
+		expect(grok.isFastModeEnabled()).toBe(true);
+		expect(grok.isFastModeActive()).toBe(false);
+	});
+
+	it.each([
+		[
+			"unverified Grok proxies",
+			{
+				id: "x-ai/grok-4-3",
+				api: "openai-completions" as const,
+				provider: "aimlapi",
+				baseUrl: "https://api.aimlapi.com/v1",
+			},
+		],
+		[
+			"grok-imagine SKUs",
+			{
+				id: "grok-imagine-image",
+				api: "openai-completions" as const,
+				provider: "xai",
+				baseUrl: "https://api.x.ai/v1",
+			},
+		],
+		[
+			"grok-stt SKUs",
+			{
+				id: "grok-stt-example",
+				api: "openai-completions" as const,
+				provider: "xai",
+				baseUrl: "https://api.x.ai/v1",
+			},
+		],
+		[
+			"GitHub Copilot Grok",
+			{
+				id: "grok-4.6",
+				api: "openai-completions" as const,
+				provider: "github-copilot",
+				baseUrl: "https://api.githubcopilot.com",
+			},
+		],
+	])("rejects Fast mode on %s", (_label, spec) => {
+		const grok = createSession(tierModel(spec));
+		expect(grok.setFastMode(true)).toBe(false);
+	});
+
 	it("keeps explicit tier controls idempotent without clearing the other tier", async () => {
 		const live = createSession(codexModel(["priority", "ultrafast"]));
 		for (const [command, tier] of [

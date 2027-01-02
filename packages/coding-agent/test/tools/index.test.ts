@@ -74,7 +74,13 @@ describe("createTools", () => {
 	});
 
 	it.each<[string, Partial<ToolSession>, Record<string, unknown>, string[], string[]]>([
-		["normalizes legacy names", {}, { "astGrep.enabled": false }, ["search", "glob", "grep"], ["grep", "glob"]],
+		[
+			"normalizes legacy names",
+			{},
+			{ "astGrep.enabled": false, "codeIntel.enabled": false },
+			["search", "glob", "grep"],
+			["grep", "glob"],
+		],
 		["lowercases a requested subset", {}, {}, ["Read", "Write"], ["read", "write"]],
 		["includes hidden tools when requested", {}, {}, ["yield"], ["yield"]],
 		[

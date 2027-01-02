@@ -65,7 +65,12 @@ describe("task agent revived after its run ended", () => {
 		});
 		const agentId = started.details!.async!.jobId;
 		await manager.getJob(agentId)?.promise.catch(() => {});
-		expect(frames.at(-1)?.details?.async).toEqual({ state: "failed", jobId: agentId, type: "task" });
+		expect(frames.at(-1)?.details?.async).toEqual({
+			state: "failed",
+			jobId: agentId,
+			type: "task",
+			taskToolCallId: "tc-task",
+		});
 		const firstRunFrames = frames.length;
 
 		// The executor arms the ended agent's wake monitor with the spawn's options.

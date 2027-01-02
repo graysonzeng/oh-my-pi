@@ -3160,6 +3160,12 @@ pub struct Goal {
 	pub updated_at: i64,
 	#[serde(rename = "tokenBudget", default, skip_serializing_if = "Option::is_none")]
 	pub token_budget: Option<i64>,
+	/// Headless auto-continuations spent on this goal.
+	#[serde(rename = "headlessContinuationCount", default, skip_serializing_if = "Option::is_none")]
+	pub headless_continuation_count: Option<i64>,
+	/// Host completion-gate state (verification, decisions, no-progress).
+	#[serde(rename = "hostGate", default, skip_serializing_if = "Option::is_none")]
+	pub host_gate: Option<Value>,
 }
 
 /// Session goal mode; `mode` is `"exiting"` while a completed goal unwinds.
@@ -3344,6 +3350,8 @@ pub enum AdvisorStatus {
 	Error,
 	#[serde(rename = "no_model")]
 	NoModel,
+	#[serde(rename = "same_model")]
+	SameModel,
 }
 
 impl AdvisorStatus {
@@ -3355,6 +3363,7 @@ impl AdvisorStatus {
 			Self::QuotaExhausted => "quota_exhausted",
 			Self::Error => "error",
 			Self::NoModel => "no_model",
+			Self::SameModel => "same_model",
 		}
 	}
 }
@@ -4389,6 +4398,8 @@ pub enum AutoCompactionAction {
 	Smolscan,
 	#[serde(rename = "snapcompact")]
 	Snapcompact,
+	#[serde(rename = "structured")]
+	Structured,
 }
 
 impl AutoCompactionAction {
@@ -4402,6 +4413,7 @@ impl AutoCompactionAction {
 			Self::Spotlight => "spotlight",
 			Self::Smolscan => "smolscan",
 			Self::Snapcompact => "snapcompact",
+			Self::Structured => "structured",
 		}
 	}
 }
@@ -4504,6 +4516,9 @@ pub struct AgentEndEvent {
 	/// False when a continuation or async delivery remains.
 	#[serde(rename = "isTerminal", default, skip_serializing_if = "Option::is_none")]
 	pub is_terminal: Option<bool>,
+	/// Async-job delivery that produced this run, when one did.
+	#[serde(rename = "deliveryId", default, skip_serializing_if = "Option::is_none")]
+	pub delivery_id: Option<String>,
 	/// The agent finished its turn and resumes only for queued input or background-job results.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub yielded: Option<bool>,
@@ -5090,6 +5105,9 @@ pub struct SubagentLifecyclePayload {
 	/// Original agent creation time in Unix milliseconds, shared by all turns.
 	#[serde(rename = "createdAt", default, skip_serializing_if = "Option::is_none")]
 	pub created_at: Option<i64>,
+	/// How a settled subagent ended, when it did not complete normally.
+	#[serde(rename = "completionKind", default, skip_serializing_if = "Option::is_none")]
+	pub completion_kind: Option<SubagentLifecyclePayloadCompletionKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6233,6 +6251,17 @@ pub struct SetFastModeParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetPtcModeParams {
+	pub mode: SetPtcModeParamsMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetPtcModeResult {
+	pub mode: SetPtcModeResultMode,
+	pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetSlowModeParams {
 	pub enabled: bool,
 }
@@ -7068,6 +7097,30 @@ impl<'de> Deserialize<'de> for LitCostCap {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SubagentLifecyclePayloadCompletionKind {
+	#[serde(rename = "completed")]
+	Completed,
+	#[serde(rename = "budget_stop")]
+	BudgetStop,
+	#[serde(rename = "timeout")]
+	Timeout,
+	#[serde(rename = "hard_abort")]
+	HardAbort,
+}
+
+impl SubagentLifecyclePayloadCompletionKind {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Completed => "completed",
+			Self::BudgetStop => "budget_stop",
+			Self::Timeout => "timeout",
+			Self::HardAbort => "hard_abort",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DictationStateEventState {
 	#[serde(rename = "starting")]
 	Starting,
@@ -7144,6 +7197,48 @@ impl HostUriResultContentType {
 			Self::TextMarkdown => "text/markdown",
 			Self::ApplicationJson => "application/json",
 			Self::TextPlain => "text/plain",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SetPtcModeParamsMode {
+	#[serde(rename = "off")]
+	Off,
+	#[serde(rename = "on")]
+	On,
+	#[serde(rename = "auto")]
+	Auto,
+}
+
+impl SetPtcModeParamsMode {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Off => "off",
+			Self::On => "on",
+			Self::Auto => "auto",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SetPtcModeResultMode {
+	#[serde(rename = "off")]
+	Off,
+	#[serde(rename = "on")]
+	On,
+	#[serde(rename = "auto")]
+	Auto,
+}
+
+impl SetPtcModeResultMode {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Off => "off",
+			Self::On => "on",
+			Self::Auto => "auto",
 		}
 	}
 }
@@ -7570,6 +7665,22 @@ impl Command for SetFastModeCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<FastModeResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Set programmatic tool calling mode (`off`, `on`, or `auto`); returns the mode and whether it is active.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetPtcModeCommand {
+	pub mode: SetPtcModeParamsMode,
+}
+
+impl Command for SetPtcModeCommand {
+	const NAME: &'static str = "set_ptc_mode";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = SetPtcModeResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<SetPtcModeResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

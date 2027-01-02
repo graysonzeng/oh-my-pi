@@ -85,6 +85,8 @@ export type {
 export * from "./tools";
 export * from "./tools/hashline-header-path";
 export * from "./utils/github";
+// Workflow (single barrel — workflow/index re-exports runtime-adapter)
+export * from "./workflow";
 // Helpers and setting handles for extensions, so they need not import internal paths
 export { ansiSpans } from "./ui/transcript/messages/spans";
 export { cfgExtensionTranscriptPresenters, type SkillsSettings } from "./extensibility/settings";

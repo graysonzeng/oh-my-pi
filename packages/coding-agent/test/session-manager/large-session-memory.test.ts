@@ -101,7 +101,7 @@ describe("large session memory guards", () => {
 		expect(superseded.summary).toContain("Superseded compaction");
 		expect((superseded.blocks ?? []).some(block => block.type === "image")).toBeFalse();
 
-		session.branch(rewindId);
+		await session.branch(rewindId);
 		const rewound = session.buildSessionContext().messages[0];
 		if (rewound?.role !== "compactionSummary") throw new Error("Expected rewound compaction summary");
 		expect(rewound.summary).toBe(firstSummary);
@@ -116,12 +116,12 @@ describe("large session memory guards", () => {
 		for (const s of [firstSummary, archivedFrame, secondSummary]) expect(persisted).toContain(s);
 	});
 
-	it("preserves sibling-branch compactions when a newer compaction lands on another branch", () => {
+	it("preserves sibling-branch compactions when a newer compaction lands on another branch", async () => {
 		const { session, rootId } = memorySession();
 		const summaryA = `branch-a-${"x".repeat(1024)}`;
 		const preserveA = { openaiRemoteCompaction: { provider: "anthropic", replacementHistory: [] } };
 		const idA = session.appendCompaction(summaryA, undefined, rootId, 1000, { preserveData: preserveA });
-		session.branch(rootId);
+		await session.branch(rootId);
 		session.appendMessage(assistant("branch B reply"));
 		const summaryB = `branch-b-${"y".repeat(1024)}`;
 		session.appendCompaction(summaryB, undefined, rootId, 1000);

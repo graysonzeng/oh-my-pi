@@ -395,7 +395,7 @@ describe("system prompt tool inventory", () => {
 	it("uses a conservative fallback inventory and keeps visible skills when no tools map is provided", async () => {
 		const { text } = await prompt({ skills: [skill("prompt-authoring")] });
 		expect(inventoryNames(text)).toEqual([...DEFAULT_SYSTEM_PROMPT_TOOL_NAMES]);
-		expect(text).toContain("- prompt-authoring: prompt-authoring description");
+		expect(text).toContain("- `skill://prompt-authoring`: prompt-authoring description");
 	});
 
 	it("omits eval guidance from tools and prompt when every eval backend is disabled", async () => {
@@ -561,6 +561,37 @@ describe("system prompt tool inventory", () => {
 		});
 	});
 
+	it("lists unglobbed routing rules as rule:// URIs, not skill names", async () => {
+		const rulePath = path.join(tempDir, "adaptive-delivery.md");
+		const { text } = await prompt({
+			skills: [
+				{
+					name: "engineering-flow",
+					description: "Verification workflow",
+					filePath: path.join(tempDir, "SKILL.md"),
+					baseDir: tempDir,
+					source: "test",
+				},
+			],
+			rules: [
+				{
+					name: "adaptive-delivery",
+					path: rulePath,
+					description: "Use when workflow choice is unclear",
+				},
+			],
+			toolNames: ["read"],
+			tools: TOOLS,
+		});
+		expect(text).toContain("Names in `<domain-rules>` are `rule://`, not `skill://`");
+		expect(text).toContain("`adaptive-delivery` is `rule://adaptive-delivery`, not a skill");
+		expect(text).toContain("- `skill://engineering-flow`: Verification workflow");
+		expect(text).toContain("- `rule://adaptive-delivery`: Use when workflow choice is unclear");
+		expect(text).not.toContain("- adaptive-delivery ():");
+		expect(text).not.toContain("- `rule://adaptive-delivery` ():");
+		expect(text).not.toContain("delivery-route skill");
+	});
+
 	it("renders scout and todo guidance only when those tools are available", async () => {
 		const scout = async (scoutAvailable: boolean) =>
 			(await prompt({ toolNames: ["read", "bash", "task"], tools: TOOLS, delegationBias: "eager", scoutAvailable }))
@@ -570,8 +601,8 @@ describe("system prompt tool inventory", () => {
 
 		const todo = async (toolNames: string[]) =>
 			(await prompt({ toolNames, tools: TOOLS, nativeTools: true, inlineToolDescriptors: false })).text;
-		expect(await todo(["read", "bash", "todo"])).toContain("Update todos");
-		expect(await todo(["read", "bash"])).not.toContain("Update todos");
+		expect(await todo(["read", "bash", "todo"])).toContain("Use todos");
+		expect(await todo(["read", "bash"])).not.toContain("Use todos");
 	});
 
 	// A session without `read` cannot open `help://read/urls`, so the grammar that link stands for must ship inline.

@@ -126,6 +126,9 @@ async function runToContinuation(
 	const message = {
 		...createAssistantMessage("Done."),
 		usage: { ...createAssistantMessage("").usage, input: 190_000, output: 1_000, totalTokens: 191_000 },
+		// A synthetic new turn must not reuse the just-settled response timestamp.
+		timestamp:
+			session.agent.state.messages.reduce((latest, message) => Math.max(latest, message.timestamp), Date.now()) + 1,
 	};
 	session.agent.emitExternalEvent({ type: "message_end", message });
 	session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });

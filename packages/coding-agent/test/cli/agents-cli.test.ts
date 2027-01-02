@@ -21,7 +21,7 @@ it("unpacks bundled agents to files that parse back to the same definition", asy
 	const shipped = agentsModule.loadBundledAgents();
 	const scout = shipped.find(agent => agent.name === "scout");
 	if (!scout) throw new Error("Missing bundled scout");
-	expect(scout.readSummarize).toBe(false);
+	expect(scout.readSummarize).toBe(true);
 	// No bundled agent declares `mcp`, so restricted variants exercise both of its written forms.
 	const bundled: AgentDefinition[] = [
 		...shipped,

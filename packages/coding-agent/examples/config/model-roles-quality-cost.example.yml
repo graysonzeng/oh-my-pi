@@ -1,0 +1,48 @@
+# Recommended modelRoles for the quality/cost routing policy.
+# Copy entries into ~/.omp/agent/config.yml (or project .omp/config.yml).
+# Do not treat this file as a machine-wide default — it is documentation only.
+#
+# Comma lists are ordered attempt chains: credential/auth/credits failures move
+# to the next selector via model-resolver + retry.fallbackChains derivation.
+# Thinking suffixes use existing modelRoles selectors (`:medium`, `:high`, …).
+#
+# Snapshot of 2026-12-25. Opus orchestrates, Sol plans and reviews, Grok runs
+# short well-defined work at `high` or above. Long multi-step work goes to Sol
+# through an explicit `model` on the `task` call. Verification never runs on
+# the cheap tier.
+#
+# paired_evidence_ready=false — these are recommended examples, not measured
+# live wins. See docs/design/2026-10-11-model-routing-cost-latency.md.
+
+modelRoles:
+  default: gateway/claude-opus-5.6:high, gateway/gpt-6.1-sol:high
+  slow: gateway/gpt-6.1-sol:high, gateway/claude-opus-5.5:high
+  plan: gateway/gpt-6.1-sol:high, gateway/claude-opus-5.5:high
+  task: gateway/grok-4.7:high, gateway/gpt-6.1-sol:high
+  smol: gateway/grok-4.6:high, gateway/grok-4.7:high
+  commit: gateway/grok-4.6:high, gateway/grok-4.7:high
+  judge: "typesafe/jev-latest, @smol, @default"
+
+# Caps for agents that only run Grok. `task` is left out because Sol shares it.
+task:
+  agentSoftRequestBudget:
+    sonic: 30
+    subagent-grok: 40
+    scout: 60
+
+# Optional explicit runtime chains (override derived tails from modelRoles commas):
+# retry:
+#   fallbackChains:
+#     default: ["gateway/gpt-6.1-sol:high"]
+#     task: ["gateway/gpt-6.1-sol:high"]
+
+# Keep production soft-cap and advisor caps (defaults shown for reference):
+# compaction:
+#   thresholdPercent: 60
+#   thresholdTokens: -1
+# advisor:
+#   allowSameModel: false
+# consult:
+#   allowSameModel: false
+#   maxUsesPerTurn: 2
+#   maxUsesPerSession: 12

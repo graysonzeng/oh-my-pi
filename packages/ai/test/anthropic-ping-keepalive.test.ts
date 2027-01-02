@@ -46,22 +46,28 @@ async function runScript(
 ) {
 	let pings = 0;
 	let started = false;
+	let waiting = false;
+	const firstWait = script.findIndex(step => step.event === "hang-with-pings" || step.waitMs > 0);
 	const controller = new AbortController();
 	const create = (_body: unknown, requestOptions?: { signal?: AbortSignal }) => {
 		const signal = requestOptions?.signal;
 		const data = {
 			async *[Symbol.asyncIterator]() {
 				started = true;
-				for (const step of script) {
+				for (const [index, step] of script.entries()) {
 					if (step.event === "hang-with-pings") {
 						// Wedged upstream: no semantic events, but the edge keeps the SSE alive with pings.
 						while (true) {
+							if (index === firstWait) waiting = true;
 							await waitForDelayOrAbort(step.waitMs, signal);
 							pings++;
 							yield { type: "ping" };
 						}
 					}
-					if (step.waitMs > 0) await waitForDelayOrAbort(step.waitMs, signal);
+					if (step.waitMs > 0) {
+						if (index === firstWait) waiting = true;
+						await waitForDelayOrAbort(step.waitMs, signal);
+					}
 					if (step.event.type === "ping") pings++;
 					yield step.event;
 				}
@@ -88,8 +94,9 @@ async function runScript(
 			settled = true;
 		});
 	try {
-		for (let i = 0; i < 1000 && !started; i++) await Promise.resolve();
+		for (let i = 0; i < 1000 && !(firstWait >= 0 ? waiting : started); i++) await Promise.resolve();
 		expect(started).toBe(true);
+		if (firstWait >= 0) expect(waiting).toBe(true);
 		await drainMicrotasks();
 		let steps = 0;
 		while (steps < maxSteps && !settled) {

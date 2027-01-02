@@ -530,6 +530,7 @@ fn assert_seen_lines(
 	text: &str,
 	current: Option<&str>,
 	max_columns: usize,
+	reveal_max_columns: usize,
 ) -> Result<(), EditError> {
 	let Some(snapshot) = store.by_content(canonical, text) else {
 		// No retained read (restart, store eviction): the tag still matches the
@@ -591,7 +592,12 @@ fn assert_seen_lines(
 			continue;
 		};
 		cut |= max_columns != 0 && value.len() > max_columns;
-		if value.chars().count() > SEEN_LINE_REVEAL_MAX_COLUMNS {
+		let reveal_cap = if reveal_max_columns == 0 {
+			2048
+		} else {
+			reveal_max_columns.clamp(SEEN_LINE_REVEAL_MAX_COLUMNS, 2048)
+		};
+		if value.chars().count() > reveal_cap {
 			if let Some(current) = current {
 				return Err(stale_unseen_rejection(
 					section, &unseen, &guarded, expected, canonical, store, text, current, true,
@@ -712,6 +718,7 @@ fn record_reply_provenance(
 
 /// `seen_line_guard` enables the displayed-line guard with its column cap
 /// (see [`crate::session::SessionConfig::max_columns`]); `None` disables it.
+/// `reveal_max_columns` is the inline-reveal cap (0: 2048).
 pub(crate) fn apply_with_recovery(
 	section: &PatchSection,
 	canonical: &Location,
@@ -720,6 +727,7 @@ pub(crate) fn apply_with_recovery(
 	clipboard: &mut Clipboard,
 	store: &EditStore,
 	seen_line_guard: Option<usize>,
+	reveal_max_columns: usize,
 ) -> Result<ApplyResult, EditError> {
 	let expected = section.file_hash.as_deref().unwrap_or_default();
 	let live_matches = file_hash(normalized).eq_ignore_ascii_case(expected);
@@ -739,6 +747,19 @@ pub(crate) fn apply_with_recovery(
 		}
 	}
 	let stored = store.by_hash(canonical, expected);
+	// Identical bytes elsewhere are not this path's tag. A cold store has no
+	// retained issuer, and a path this session actually read still matches.
+	let live_hash = file_hash(normalized);
+	if live_matches
+		&& stored.is_none()
+		&& !store.has_hash(canonical, &live_hash)
+		&& store
+			.paths_with_hash(&live_hash)
+			.iter()
+			.any(|path| path != canonical)
+	{
+		return Err(mismatch(section, canonical, normalized, expected, store));
+	}
 	let mut block_resolutions = Vec::new();
 	let mut resolve_warnings = Vec::new();
 	let resolved = if has_block_edit(edits) {
@@ -772,6 +793,7 @@ pub(crate) fn apply_with_recovery(
 				normalized,
 				None,
 				max_columns,
+				reveal_max_columns,
 			)?;
 		}
 		let mut result = apply_edits(normalized, &resolved, ApplyOptions {
@@ -827,6 +849,7 @@ pub(crate) fn apply_with_recovery(
 				&snapshot.text,
 				Some(normalized),
 				max_columns,
+				reveal_max_columns,
 			)?;
 		}
 		resolve_warnings.extend(recovered.warnings);
@@ -864,7 +887,27 @@ fn format_block_resolution(resolution: &BlockResolution) -> String {
 
 /// Rebind a missing disk path to the unique local snapshot with its tag and
 /// name when the replacement is inside the session's sandbox. Otherwise,
-/// report the other path without rebinding.
+/// report the other path without rebinding. Internal URLs are never rebound.
+fn snapshot_suffix_candidates(
+	path: &str,
+	tag: &str,
+	store: &EditStore,
+	files: &mut dyn FileSource,
+) -> Vec<std::path::PathBuf> {
+	let mut candidates = store
+		.paths_with_hash(tag)
+		.into_iter()
+		.map(|Location::Disk(candidate)| candidate)
+		.filter(|candidate| {
+			candidate.ends_with(std::path::Path::new(path))
+				&& files.exists(&Location::Disk(candidate.clone()))
+		})
+		.collect::<Vec<_>>();
+	candidates.sort();
+	candidates.dedup();
+	candidates
+}
+
 pub(crate) fn recover_target(
 	section: &PatchSection,
 	initial: &Resolved,
@@ -872,32 +915,41 @@ pub(crate) fn recover_target(
 	store: &EditStore,
 ) -> Result<Option<(PatchSection, Resolved)>, EditError> {
 	let Location::Disk(initial_path) = &initial.location;
-	if files.exists(&initial.location) {
+	if files.exists(&initial.location) || files.policy().is_internal_url(&section.path) {
 		return Ok(None);
 	}
 	let Some(tag) = section.file_hash.as_deref() else {
 		return Ok(None);
 	};
+	let suffix = snapshot_suffix_candidates(&section.path, tag, store, files);
+	if let [path] = suffix.as_slice() {
+		let display = path.to_string_lossy().into_owned();
+		if !files.policy().allow_tag_path_recovery(&section.path, path) {
+			return Err(tag_path_missing_error(&section.path, &display, tag));
+		}
+		return Ok(Some((section.with_path(&display), Resolved {
+			location: Location::Disk(path.clone()),
+			display,
+		})));
+	}
 	let authored_name = initial_path.file_name();
-	let mut candidates = store
+	let mut by_name = store
 		.paths_with_hash(tag)
 		.into_iter()
 		.map(|Location::Disk(path)| path)
-		.filter(|path| path.file_name() == authored_name && path != initial_path)
+		.filter(|path| {
+			path.file_name() == authored_name
+				&& path != initial_path
+				&& files.exists(&Location::Disk(path.clone()))
+		})
 		.collect::<Vec<_>>();
-	candidates.sort();
-	candidates.dedup();
-	let [path] = candidates.as_slice() else {
+	by_name.sort();
+	by_name.dedup();
+	let [path] = by_name.as_slice() else {
 		return Ok(None);
 	};
 	let display = path.to_string_lossy().into_owned();
-	if !files.policy().allow_tag_path_recovery(&section.path, path) {
-		return Err(tag_path_missing_error(&section.path, &display, tag));
-	}
-	Ok(Some((section.with_path(&display), Resolved {
-		location: Location::Disk(path.clone()),
-		display,
-	})))
+	Err(tag_path_missing_error(&section.path, &display, tag))
 }
 /// Stage a whole-file delete for a target whose bytes cannot be decoded:
 /// existence is proven, but there is no content to diff or snapshot.
@@ -948,6 +1000,7 @@ pub fn stage_patch(
 	raw_input: &str,
 	enforce_seen_lines: bool,
 	max_columns: usize,
+	reveal_max_columns: usize,
 	files: &mut dyn FileSource,
 	store: &EditStore,
 ) -> Result<Vec<StagedFile>, EditError> {
@@ -960,6 +1013,7 @@ pub fn stage_patch(
 		match stage_section(
 			original,
 			seen_line_guard,
+			reveal_max_columns,
 			files,
 			store,
 			&mut clipboard,
@@ -1009,6 +1063,7 @@ pub fn stage_patch(
 fn stage_section(
 	original: &PatchSection,
 	seen_line_guard: Option<usize>,
+	reveal_max_columns: usize,
 	files: &mut dyn FileSource,
 	store: &EditStore,
 	clipboard: &mut Clipboard,
@@ -1043,6 +1098,35 @@ fn stage_section(
 				&clipboard.fork(),
 			);
 		}
+		if let Some(tag) = tag {
+			let candidates = snapshot_suffix_candidates(&section.path, tag, store, files);
+			if candidates.len() > 1 {
+				return Err(EditError::rejected(
+					Rejection::FileNotFound,
+					format!(
+						"File not found: {}. Multiple files match its path suffix and snapshot tag \
+						 #{tag}:\n{}",
+						section.path,
+						candidates
+							.iter()
+							.map(|path| path.display().to_string())
+							.collect::<Vec<_>>()
+							.join("\n")
+					),
+				));
+			}
+			if let [candidate] = candidates.as_slice() {
+				return Err(EditError::rejected(
+					Rejection::FileNotFound,
+					format!(
+						"File not found: {}. This session read {} with the same tag; use that full path \
+						 in the section header.",
+						section.path,
+						candidate.display()
+					),
+				));
+			}
+		}
 		return Err(EditError::rejected(
 			Rejection::FileNotFound,
 			format!("File not found: {}. Use the write tool to create new files.", section.path),
@@ -1075,6 +1159,7 @@ fn stage_section(
 		clipboard,
 		store,
 		seen_line_guard,
+		reveal_max_columns,
 	)?;
 	// A REM section's cuts only fill registers; the file is deleted whole.
 	if matches!(parsed.file_op, Some(FileOp::Rem)) {
@@ -1286,6 +1371,7 @@ mod lifecycle {
 					fuzzy_threshold:    0.0,
 					enforce_seen_lines: true,
 					max_columns:        MAX_COLUMNS,
+					reveal_max_columns: MAX_COLUMNS,
 					raw_input:          true,
 				},
 				self.store.clone(),
